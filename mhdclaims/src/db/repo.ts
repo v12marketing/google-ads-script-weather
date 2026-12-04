@@ -1,5 +1,6 @@
 import type { Db } from './index.js';
 import { nowIso } from './index.js';
+import { claimSeqOf, formatClaimNumber, normaliseClaimNumber, validClaimNumber } from '../domain/claim-number.js';
 import type {
   Claim,
   ClaimFile,
@@ -44,6 +45,13 @@ interface ClaimRow {
   settlement_checked_at: string | null;
   settlement_sign_url: string | null;
   payment_details_received_at: string | null;
+  client_name: string | null;
+  damage_type: string | null;
+  awaiting_since: string | null;
+  last_claimant_activity_at: string | null;
+  no_response_reminded_at: string | null;
+  closed_for_no_response_at: string | null;
+  terms_accepted_at: string | null;
   received_at: string;
   updated_at: string;
 }
@@ -73,6 +81,13 @@ const toClaim = (r: ClaimRow): Claim => ({
   settlementSeenAt: r.settlement_seen_at,
   settlementSignUrl: r.settlement_sign_url,
   paymentDetailsReceivedAt: r.payment_details_received_at,
+  clientName: r.client_name,
+  damageType: r.damage_type,
+  awaitingSince: r.awaiting_since,
+  lastClaimantActivityAt: r.last_claimant_activity_at,
+  noResponseRemindedAt: r.no_response_reminded_at,
+  closedForNoResponseAt: r.closed_for_no_response_at,
+  termsAcceptedAt: r.terms_accepted_at,
   receivedAt: r.received_at,
   updatedAt: r.updated_at,
 });
@@ -88,9 +103,12 @@ export interface NewClaim {
   statusLabel: string | null;
   amountClaimed: number | null;
   receivedAt: string;
-  // The claim number already on the item, if any (e.g. an item taken in again
-  // after a restore): kept when it is well-formed and no other claim has it.
+  // The claim number already on the item, if any: a retailer's number the team
+  // typed, or ours on an item taken in again after a restore. Kept when it is
+  // valid and no other claim has it.
   claimNumber?: string | null;
+  clientName?: string | null;
+  damageType?: string | null;
 }
 
 export type ClaimPatch = Partial<{
@@ -119,6 +137,13 @@ export type ClaimPatch = Partial<{
   settlementSeenAt: string | null;
   settlementSignUrl: string | null;
   paymentDetailsReceivedAt: string | null;
+  clientName: string | null;
+  damageType: string | null;
+  awaitingSince: string | null;
+  lastClaimantActivityAt: string | null;
+  noResponseRemindedAt: string | null;
+  closedForNoResponseAt: string | null;
+  termsAcceptedAt: string | null;
 }>;
 
 const PATCH_COLUMNS: Record<keyof ClaimPatch, string> = {
@@ -147,17 +172,16 @@ const PATCH_COLUMNS: Record<keyof ClaimPatch, string> = {
   settlementSeenAt: 'settlement_seen_at',
   settlementSignUrl: 'settlement_sign_url',
   paymentDetailsReceivedAt: 'payment_details_received_at',
+  clientName: 'client_name',
+  damageType: 'damage_type',
+  awaitingSince: 'awaiting_since',
+  lastClaimantActivityAt: 'last_claimant_activity_at',
+  noResponseRemindedAt: 'no_response_reminded_at',
+  closedForNoResponseAt: 'closed_for_no_response_at',
+  termsAcceptedAt: 'terms_accepted_at',
 };
 
-export const formatClaimNumber = (seq: number): string => `HDC-${String(seq).padStart(6, '0')}`;
-
-// The sequence number of a claim number exactly as formatClaimNumber writes it, else null.
-export function claimSeqOf(claimNumber: string | null | undefined): number | null {
-  const m = /^HDC-(\d{6,9})$/.exec(claimNumber?.trim() ?? '');
-  if (!m) return null;
-  const seq = Number(m[1]);
-  return seq > 0 && formatClaimNumber(seq) === claimNumber!.trim() ? seq : null;
-}
+export { claimSeqOf, formatClaimNumber, normaliseClaimNumber, validClaimNumber } from '../domain/claim-number.js';
 
 export class Repo {
   constructor(readonly db: Db) {}
@@ -169,11 +193,41 @@ export class Repo {
     return r ? toClaim(r) : null;
   }
 
+  // Claim numbers are stored normalised (domain/claim-number.ts), so any spacing
+  // or letter case finds the claim.
   getClaimByNumber(claimNumber: string): Claim | null {
-    const r = this.db.prepare('SELECT * FROM claims WHERE claim_number = ?').get(claimNumber.trim().toUpperCase()) as
+    const r = this.db.prepare('SELECT * FROM claims WHERE claim_number = ?').get(normaliseClaimNumber(claimNumber)) as
       | ClaimRow
       | undefined;
     return r ? toClaim(r) : null;
+  }
+
+  // The claim (other than exceptItemId) that has this number, or whose own
+  // sequence number it is (HDC-000123 is reserved for the claim given seq 123
+  // even after that claim took a retailer's number). Null when it is free.
+  claimHoldingNumber(claimNumber: string, exceptItemId: string | null = null): Claim | null {
+    const n = normaliseClaimNumber(claimNumber);
+    const seq = claimSeqOf(n);
+    const r = this.db
+      .prepare('SELECT * FROM claims WHERE (claim_number = ? OR seq = ?) AND item_id IS NOT ? LIMIT 1')
+      .get(n, seq ?? -1, exceptItemId) as ClaimRow | undefined;
+    return r ? toClaim(r) : null;
+  }
+
+  // Gives the claim a number the team typed on the board. 'taken' when another
+  // claim has it (or it is another claim's own HDC number). Our own sequence
+  // moves past an HDC number taken this way, as at intake, so it is never handed
+  // out again.
+  renumberClaim(itemId: string, claimNumber: string): 'changed' | 'taken' | 'invalid' {
+    const n = validClaimNumber(claimNumber);
+    if (!n) return 'invalid';
+    return this.db.transaction(() => {
+      if (this.claimHoldingNumber(n, itemId)) return 'taken' as const;
+      const seq = claimSeqOf(n);
+      if (seq !== null) this.db.prepare('UPDATE claim_number_seq SET last = MAX(last, ?) WHERE id = 1').run(seq);
+      this.db.prepare('UPDATE claims SET claim_number = ?, updated_at = ? WHERE item_id = ?').run(n, nowIso(), itemId);
+      return 'changed' as const;
+    })();
   }
 
   getClaimByTokenHash(tokenHash: string): Claim | null {
@@ -264,28 +318,34 @@ export class Repo {
     return this.db.transaction(() => {
       const existing = this.getClaim(input.itemId);
       if (existing) return { claim: existing, created: false };
-      // An item that already carries its own claim number (its claim was lost in
-      // a restore) keeps it, and the sequence moves past it so it is never handed
-      // out again. Otherwise (none, malformed, or another claim's) a new one.
-      const kept = claimSeqOf(input.claimNumber);
-      const free = kept !== null && !this.db.prepare('SELECT 1 FROM claims WHERE seq = ? OR claim_number = ?').get(kept, formatClaimNumber(kept));
+      // Every claim gets its own sequence number. An item that already carries
+      // one of our numbers (its claim was lost in a restore) keeps it, and the
+      // sequence moves past it so it is never handed out again. An item carrying
+      // a retailer's number keeps that as its claim number. Otherwise (none,
+      // invalid, or another claim's) the claim is numbered from the sequence.
+      const typed = validClaimNumber(input.claimNumber);
+      const free = typed && !this.claimHoldingNumber(typed) ? typed : null;
+      const kept = claimSeqOf(free);
       let seq: number;
-      if (free) {
+      let claimNumber: string;
+      if (kept !== null) {
         seq = kept;
+        claimNumber = formatClaimNumber(seq);
         this.db.prepare('UPDATE claim_number_seq SET last = MAX(last, ?) WHERE id = 1').run(seq);
       } else {
         seq = (this.db.prepare('UPDATE claim_number_seq SET last = last + 1 WHERE id = 1 RETURNING last').get() as { last: number }).last;
+        claimNumber = free ?? formatClaimNumber(seq);
       }
       const now = nowIso();
       this.db
         .prepare(
           `INSERT INTO claims (item_id, claim_number, seq, claimant_name, first_name, email, phone, sms_opt_in,
-             status_key, status_label, amount_claimed, token_version, token_hash, received_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
+             status_key, status_label, amount_claimed, client_name, damage_type, token_version, token_hash, received_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
         )
         .run(
           input.itemId,
-          formatClaimNumber(seq),
+          claimNumber,
           seq,
           input.claimantName,
           input.firstName,
@@ -295,6 +355,8 @@ export class Repo {
           input.statusKey,
           input.statusLabel,
           input.amountClaimed,
+          input.clientName ?? null,
+          input.damageType ?? null,
           tokenHashFor(input.itemId, 1),
           input.receivedAt,
           now,

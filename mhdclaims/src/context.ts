@@ -17,6 +17,8 @@ import { createPaymentService } from './services/payment.js';
 import { createMessagingService } from './services/messaging.js';
 import { createFileService } from './services/files.js';
 import { createAuthService } from './services/auth.js';
+import { createNoResponseService } from './services/no-response.js';
+import { createTermsService } from './services/terms.js';
 import { registerJobHandlers } from './services/handlers.js';
 
 export interface ContextDeps {
@@ -55,6 +57,8 @@ export function buildContext(deps: ContextDeps): AppContext {
   services.messaging = createMessagingService(core, services);
   services.files = createFileService(core, services);
   services.auth = createAuthService(core, services);
+  services.noResponse = createNoResponseService(core, services);
+  services.terms = createTermsService(core, services);
 
   const ctx: AppContext = { ...core, services };
   registerJobHandlers(ctx);

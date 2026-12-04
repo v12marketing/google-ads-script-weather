@@ -1,5 +1,6 @@
 import { createHash, createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
 import { nowIso } from '../db/index.js';
+import { validClaimNumber } from '../domain/claim-number.js';
 import type { Claim } from '../domain/types.js';
 import { html } from '../web/html.js';
 import { businessDate, onceFor } from './claim-fields.js';
@@ -51,6 +52,12 @@ export function maskEmail(email: string | null | undefined): string {
   const name = Array.from(dot > 0 ? domain.slice(0, dot) : domain);
   const tld = dot > 0 ? domain.slice(dot) : '';
   return `${local[0]}***@${name[0] ?? ''}***${tld}`;
+}
+
+// "+16035550100" -> "***-***-0100": enough for the claimant to recognise their number.
+export function maskPhone(phone: string | null | undefined): string {
+  const digits = (phone ?? '').replace(/\D/g, '');
+  return digits.length >= 7 ? `***-***-${digits.slice(-4)}` : '';
 }
 
 // Error text for logs: first line only, with links and anything code-shaped masked
@@ -210,29 +217,50 @@ export function createAuthService(ctx: CoreContext, services: Services): AuthSer
     log.info({ itemId: claims[0]!.itemId, claims: claims.length }, 'auth: claim links sent');
   }
 
+  // Records one request for the subject (an HMAC of an address or claim number),
+  // unless it already had CLAIM_LINKS_MAX in the last hour. Counted whether or
+  // not the subject is known, so the limit reveals nothing.
+  const claimLinksAllowed = (kind: 'claim_links' | 'claim_link_number', subject: string): boolean =>
+    db.transaction(() => {
+      const { n } = db
+        .prepare('SELECT COUNT(*) AS n FROM auth_rate_events WHERE kind = ? AND subject_hash = ? AND created_at > ?')
+        .get(kind, subject, isoAgo(CLAIM_LINKS_WINDOW_MS)) as { n: number };
+      if (n >= CLAIM_LINKS_MAX) return false;
+      db.prepare('DELETE FROM auth_rate_events WHERE kind = ? AND created_at < ?').run(kind, isoAgo(24 * 60 * 60_000));
+      db.prepare('INSERT INTO auth_rate_events (kind, subject_hash, created_at) VALUES (?, ?, ?)').run(kind, subject, nowIso());
+      return true;
+    })();
+
+  // Not awaited: how long the request takes must not reveal whether there was
+  // anything to send. Failures are logged; the claimant can ask again.
+  const sendInBackground = (claims: Claim[]): void => {
+    if (claims.length) void deliverClaimLinks(claims).catch((err) => log.warn({ err: safeErr(err) }, 'auth: claim links email failed'));
+  };
+
+  // Every path yields once the same way (in-process fakes settle here too).
+  const settle = (): Promise<void> => new Promise<void>((resolve) => setImmediate(resolve));
+
   async function sendClaimLinks(email: string): Promise<void> {
     const addr = typeof email === 'string' ? email.trim().toLowerCase() : '';
     if (addr && addr.length <= 254 && EMAIL_RE.test(addr)) {
-      const subject = hmac(`claim-links:${addr}`);
-      // Counted whether or not the address is known, so the limit reveals nothing.
-      const allowed = db.transaction(() => {
-        const { n } = db
-          .prepare(`SELECT COUNT(*) AS n FROM auth_rate_events WHERE kind = 'claim_links' AND subject_hash = ? AND created_at > ?`)
-          .get(subject, isoAgo(CLAIM_LINKS_WINDOW_MS)) as { n: number };
-        if (n >= CLAIM_LINKS_MAX) return false;
-        db.prepare(`DELETE FROM auth_rate_events WHERE kind = 'claim_links' AND created_at < ?`).run(isoAgo(24 * 60 * 60_000));
-        db.prepare(`INSERT INTO auth_rate_events (kind, subject_hash, created_at) VALUES ('claim_links', ?, ?)`).run(subject, nowIso());
-        return true;
-      })();
-      const claims = allowed ? repo.findClaimsByEmail(addr).filter((c) => c.email) : [];
+      const allowed = claimLinksAllowed('claim_links', hmac(`claim-links:${addr}`));
       if (!allowed) log.info({}, 'auth: claim links request rate-limited');
-      // Not awaited: how long the request takes must not reveal whether the
-      // address has claims. Failures are logged; the claimant can ask again.
-      if (claims.length) void deliverClaimLinks(claims).catch((err) => log.warn({ err: safeErr(err) }, 'auth: claim links email failed'));
+      sendInBackground(allowed ? repo.findClaimsByEmail(addr).filter((c) => c.email) : []);
     }
-    // Every path yields once the same way (in-process fakes settle here too).
-    await new Promise<void>((resolve) => setImmediate(resolve));
+    await settle();
   }
 
-  return { isDeviceTrusted, sendLoginCode, verifyLoginCode, newDeviceId, csrfToken, checkCsrf, sendClaimLinks };
+  // The link goes only to the claim's own email address, never to one given here.
+  async function sendClaimLinkForNumber(claimNumber: string): Promise<void> {
+    const n = typeof claimNumber === 'string' ? validClaimNumber(claimNumber) : null;
+    if (n) {
+      const allowed = claimLinksAllowed('claim_link_number', hmac(`claim-link-number:${n}`));
+      if (!allowed) log.info({}, 'auth: claim link request rate-limited');
+      const claim = allowed ? repo.getClaimByNumber(n) : null;
+      sendInBackground(claim?.email ? [claim] : []);
+    }
+    await settle();
+  }
+
+  return { isDeviceTrusted, sendLoginCode, verifyLoginCode, newDeviceId, csrfToken, checkCsrf, sendClaimLinks, sendClaimLinkForNumber };
 }

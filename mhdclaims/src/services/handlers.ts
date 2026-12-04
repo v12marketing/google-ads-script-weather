@@ -45,4 +45,12 @@ export function registerJobHandlers(ctx: AppContext): void {
   );
 
   jobs.register(JOB.settlementReconcile, () => s.settlement.reconcilePending());
+
+  jobs.register(JOB.claimInvitation, (p: { itemId: string }) => s.intake.handleInvitationDue(p.itemId));
+
+  jobs.register(JOB.noResponseReminder, (p: { itemId: string; awaitingSince: string }) => s.noResponse.handleReminderDue(p));
+
+  jobs.register(JOB.noResponseClose, (p: { itemId: string; awaitingSince: string }) => s.noResponse.handleCloseDue(p));
+
+  jobs.register(JOB.termsToMonday, (p: { itemId: string; smsOptIn: boolean | null }) => s.terms.syncToMonday(p));
 }

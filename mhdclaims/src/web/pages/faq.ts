@@ -44,8 +44,9 @@ export const FAQ: FaqItem[] = [
   {
     id: 'lost-link',
     q: "I can't find my claim link. What should I do?",
-    a: html`<p>Go to <a href="/find-my-claim">Find my claim</a> and enter the email address you used on your claim.
-      If there are claims for that address, we'll email you their links.</p>`,
+    a: html`<p>Go to <a href="/find-my-claim">Manage your claim</a> and enter your claim number. We'll email the link
+      to the email address on your claim. Don't have the number? Enter your email address instead, and we'll email
+      you a link to each claim we have for it.</p>`,
   },
   {
     id: 'code',

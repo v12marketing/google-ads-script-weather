@@ -9,10 +9,11 @@
 // Monday's Webhook type has no url field, so listing a board can't tell ours apart.
 
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { loadConfig, type AppConfig } from '../src/config.js';
-import { loadBoardConfig, statusKeyForLabel, visibleFileColumns, type BoardConfig } from '../src/board-config.js';
+import { labelForStatus, loadBoardConfig, statusKeyForLabel, visibleFileColumns, type BoardConfig } from '../src/board-config.js';
 import { MondayClient } from '../src/adapters/monday/client.js';
 
 const BOARDS = 'query ($ids: [ID!]) { boards(ids: $ids) { id name columns { id title type settings } } }';
@@ -80,7 +81,7 @@ function statusLabels(settings: unknown): Array<{ text: string; deactivated: boo
   return out.some((l) => l.text) ? out : null;
 }
 
-async function fetchBoards(client: MondayClient, ids: string[]): Promise<Map<string, Board>> {
+async function fetchBoards(client: Pick<MondayClient, 'query'>, ids: string[]): Promise<Map<string, Board>> {
   const data = await client.query<{ boards: Board[] | null }>(BOARDS, { ids }, 'boards');
   return new Map((data.boards ?? []).map((b) => [String(b.id), b]));
 }
@@ -117,7 +118,10 @@ function checkLabels(r: Report, board: Board, columnId: string, wanted: Array<{ 
   return labels.filter((l) => l.text && !l.deactivated).map((l) => l.text);
 }
 
-async function check(client: MondayClient, config: AppConfig, cfg: BoardConfig): Promise<number> {
+// Only the query method is used, so tests can pass a stand-in.
+type QueryClient = Pick<MondayClient, 'query'>;
+
+export async function check(client: QueryClient, config: AppConfig, cfg: BoardConfig): Promise<number> {
   const r = new Report();
 
   r.heading(`Monday API (version ${config.MONDAY_API_VERSION})`);
@@ -149,7 +153,21 @@ async function check(client: MondayClient, config: AppConfig, cfg: BoardConfig):
       { key: 'columns.claimantUploads', columnId: c.claimantUploads, types: ['file'] },
       { key: 'columns.signedSettlement', columnId: c.signedSettlement, types: ['file'] },
       ...cfg.sharedFileColumns.map((id, i) => ({ key: `sharedFileColumns[${i}]`, columnId: id, types: ['file'] })),
+      // Optional columns: checked when configured, noted when not.
+      { key: 'columns.client', columnId: c.client, types: ['status', 'color', 'dropdown', 'text'] },
+      { key: 'columns.damageType', columnId: c.damageType, types: ['status', 'color', 'dropdown', 'text'] },
+      { key: 'columns.estimates', columnId: c.estimates, types: ['file'] },
+      { key: 'columns.adjuster', columnId: c.adjuster, types: ['people', 'multiple-person'] },
+      { key: 'columns.replyFlag', columnId: c.replyFlag, types: ['status', 'color'] },
+      { key: 'columns.source', columnId: c.source, types: ['text'] },
+      { key: 'columns.noContact', columnId: c.noContact, types: ['checkbox'] },
+      { key: 'columns.termsAccepted', columnId: c.termsAccepted, types: ['date'] },
     ]);
+    if (c.replyFlag) {
+      r.heading(`Reply flag labels (column "${c.replyFlag}")`);
+      checkLabels(r, claims, c.replyFlag, [{ label: cfg.replyFlagLabel, why: 'replyFlagLabel, set when the claimant writes in' }]);
+    }
+    if (c.source) r.note(`items whose Source is "${cfg.claimForm.sourceValue}" get the claim form's confirmation; every other new item gets the invitation`);
 
     r.heading(`Status labels (column "${c.status}")`);
     const boardLabels = checkLabels(r, claims, c.status, [
@@ -161,6 +179,9 @@ async function check(client: MondayClient, config: AppConfig, cfg: BoardConfig):
     }
     const internal = boardLabels.filter((l) => !statusKeyForLabel(cfg, l));
     if (internal.length) r.note(`internal labels (no claimant message): ${internal.map((l) => `"${l}"`).join(', ')}`);
+    if (config.NO_RESPONSE_REMINDER_DAYS > 0 && !labelForStatus(cfg, 'closed')) {
+      r.note('no label in "statuses" maps to closed, so claims left without a reply are reminded but never closed automatically');
+    }
   }
 
   const pb = cfg.paymentBoard;
@@ -224,16 +245,19 @@ interface HookState {
   webhooks: SavedHook[];
 }
 
-function wantedHooks(cfg: BoardConfig): Wanted[] {
+export function wantedHooks(cfg: BoardConfig): Wanted[] {
   const claims = cfg.claimsBoardId;
   const status = cfg.columns.status;
   const list: Array<Omit<Wanted, 'key'>> = [
     { boardId: claims, event: 'create_item', columnId: null, config: null },
     // The only documented form of the status config.
     { boardId: claims, event: 'change_status_column_value', columnId: status, config: { columnId: status, columnValue: { $any$: true } } },
-    // Claimant-visible file columns, and the email and phone columns (so a
-    // correction reaches the claim page and HighLevel before the next message).
-    ...[...visibleFileColumns(cfg).map((c) => c.columnId), cfg.columns.email, cfg.columns.phone]
+    // Claimant-visible file columns (estimates included), the email and phone
+    // columns (so a correction reaches the claim page and HighLevel before the
+    // next message), the claim number column (a retailer's number typed there is
+    // adopted; our own write-back changes nothing, so it can't loop) and No contact
+    // (unticking it sends an invitation it held back).
+    ...[...visibleFileColumns(cfg).map((c) => c.columnId), cfg.columns.email, cfg.columns.phone, cfg.columns.claimNumber, cfg.columns.noContact]
       .filter((columnId): columnId is string => !!columnId)
       .map((columnId) => ({
         boardId: claims,
@@ -380,4 +404,13 @@ async function main(argv: string[]): Promise<number> {
   }
 }
 
-process.exitCode = await main(process.argv.slice(2));
+// Run as a script (not when a test imports it).
+const invokedDirectly = (() => {
+  try {
+    return !!process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
+  } catch {
+    return false;
+  }
+})();
+
+if (invokedDirectly) process.exitCode = await main(process.argv.slice(2));

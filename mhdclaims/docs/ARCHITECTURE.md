@@ -8,16 +8,31 @@ The Monday board is the record. Deployed with Docker Compose behind Caddy.
 ## Flows
 
 **New claim.** The claimant fills in the Monday WorkForm embedded on
-`/start-a-claim`. Monday creates an item and fires `create_item` →
+`/start-a-claim`, or (most often) the team opens the item on the board. Monday
+creates an item and fires `create_item` →
 `POST /webhooks/monday/<secret>` → job `monday.item_created` → `intake`:
 allocate `HDC-000123` (SQLite sequence, idempotent per item; an item that already
-carries a number no other claim has, e.g. after a restore, keeps it), write the
+carries a number no other claim has keeps it: ours after a restore, or a
+retailer's that the team typed), write the
 claim number, date received (New York date) and portal link back to the item,
 upsert the HighLevel contact, send the confirmation email (+ SMS if opted in).
+With the optional Source column, only items whose Source is the form's get the
+confirmation; any other new item was opened by the team, and job
+`claim.invitation_due` sends the invitation (email only) `INVITE_DELAY_MINUTES`
+later, re-reading the item first (held while No contact is ticked; a refresh
+after it is unticked sends it).
 Intake is resumable: a status or file event on an item whose intake didn't finish
 completes it. Any item created on
 the claims board is treated as a claim (form, manual, import). Files in the form's
 photo column may arrive after `create_item`, so intake schedules delayed file syncs.
+
+**Claim numbers.** Every claim has a sequence number; its claim number is ours
+(`HDC-000123`) or a retailer's, stored normalised (`domain/claim-number.ts`).
+The Claim # column is subscribed: a different valid number no other claim has
+is adopted (one update on the item, the HighLevel contact re-synced); a cleared,
+invalid or taken one is overwritten with the claim's number (with an update
+saying why). Our own write-back reads the same as the claim, so it ends there.
+A payment form link signed for the old number stops verifying.
 
 **Status change.** `change_status_column_value` → job → `status`: map the label to
 a `StatusKey` via `config/board.json`; unknown labels are internal (no message).
@@ -26,6 +41,16 @@ late retry or redelivery) is stale and does nothing, unless the board has moved
 on only to an internal label and the event's status is still the one the claim
 page shows (e.g. a retry after a failed send). Otherwise send the template
 for that status. `settlement_offered` also starts the settlement.
+
+**No reply.** A status change to `more_info_needed` records `awaitingSince` and
+queues `claim.no_response_reminder` (`NO_RESPONSE_REMINDER_DAYS`). It does nothing
+unless the claim (cache and board) is still on that same request with no
+message, reply or upload from the claimant since; then it sends the reminder
+with the close date and queues `claim.no_response_close`
+(`NO_RESPONSE_CLOSE_DAYS`), which, under the same checks, marks the claim
+closed for no reply and sets the board's closed label. The status job that
+follows sends `closed_no_response` instead of `closed`; any later status other
+than closed clears the mark.
 
 **Contact identity.** HighLevel sends to a contact's own email/phone and its
 upsert matches on email OR phone. So a claim's messages only go through a
@@ -74,11 +99,12 @@ Finance pays through the bank and sets the claim to "Payment sent" → final mes
 **Messages.** A Monday update starting with `To claimant:` (not authored by the
 integration user) → stored as a message, emailed (+ SMS) to the claimant with the
 text and the portal link. Claimant writes on the portal → stored at once, then a
-job posts it as an update (`From claimant (portal): …`) and notifies
-`notifyUserIds`. Email/SMS replies arrive from a HighLevel workflow (trigger:
+job posts it as an update (`From claimant (portal): …`), sets the optional reply
+flag column and notifies the people in the item's Adjuster column (else
+`notifyUserIds`). Email/SMS replies arrive from a HighLevel workflow (trigger:
 Customer Replied; action: Webhook) or a marketplace `InboundMessage` webhook →
-posted to the item the same way: the claim whose number (`HDC-…`) the subject or
-text names, else the contact's newest open claim (the team is told about the
+posted to the item the same way: the claim whose number (ours or a retailer's) the
+subject or text names, else the contact's newest open claim (the team is told about the
 others). A reply from a contact a claim had before its email or phone changed
 is filed on that claim, with a note for the team (keywords from it are ignored). An SMS that is just `STATUS` gets an automatic reply per open claim
 instead. `STOP` marks the claim opted out of SMS. Updates without the prefix are
@@ -89,7 +115,8 @@ intake-photo and claimant-upload columns, are mirrored into the cache on
 `change_column_value` events (download server-side; Monday's `public_url` is
 never exposed). Every other file column is internal and never read. Claimant
 uploads on the portal are stored at once and attached to the claimant-uploads
-column by a job.
+column by a job; a repair estimate goes to the optional Estimates column
+(claimant-visible, listed on its own on the claim page).
 
 **Portal access.** Links are `/c/<token>` where token =
 HMAC(APP_SECRET, `portal:<itemId>:<tokenVersion>`), so every email can include
@@ -97,8 +124,12 @@ it without storing it; only its SHA-256 is stored, for lookup. The first visit
 from a browser asks for a 6-digit code emailed to the claim's address (10 min
 expiry, 5 attempts; 3 per browser per 15 min and 20 per claim per day). The code
 only works in the browser that asked for it, so its email carries no claim link.
-Success sets a long-lived httpOnly device cookie trusted for that claim. `/find-my-claim` emails links for an address
-without revealing whether it is known.
+Success sets a long-lived httpOnly device cookie trusted for that claim. Then,
+once per claim (`REQUIRE_TERMS_ACCEPTANCE`), the claimant accepts the terms and
+chooses texts before anything else on the page works; a job writes the date
+and a changed texts choice to the item. `/find-my-claim` ("Manage your claim")
+emails a claim's link to the claim's own address for its claim number, or links
+for an address, without revealing whether either is known.
 
 ## Code layout
 

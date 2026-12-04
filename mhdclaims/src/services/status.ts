@@ -65,6 +65,9 @@ export function createStatusService(ctx: CoreContext, services: Services): Statu
     // "Claim received".
     const isReceived = key === 'received';
     const eventKey = isReceived ? `confirmation:${itemId}` : `status:${eventId ?? `${itemId}:${key}`}`;
+    // More info needed starts the wait for the claimant's reply; other statuses
+    // end a "closed for no reply" that no longer applies (no-response.ts).
+    claim = services.noResponse.statusChanged(claim, key, eventKey);
 
     if (key === 'settlement_offered') {
       await services.settlement.sendSettlement(claim);
@@ -78,8 +81,17 @@ export function createStatusService(ctx: CoreContext, services: Services): Statu
     }
 
     if (!isReceived) addSystemMessageOnce(ctx, `${eventKey}:message`, itemId, `Status updated: ${statusLabel}`);
-    // settlement_signed: the template carries the payment form link.
-    await services.notifier.notify(claim, key, {}, { eventKey });
+    // A claim the team opened hears from us first by its invitation, not by
+    // the received message (the confirmation's twin).
+    if (isReceived && services.intake.openedByTeam(itemId)) {
+      if (doneKey) repo.markEventProcessed(doneKey);
+      return;
+    }
+    // settlement_signed: the template carries the payment form link. A claim
+    // the integration closed because the claimant never replied gets its own
+    // closing message.
+    const template = key === 'closed' && claim.closedForNoResponseAt ? 'closed_no_response' : key;
+    await services.notifier.notify(claim, template, {}, { eventKey });
     if (doneKey) repo.markEventProcessed(doneKey);
   }
 

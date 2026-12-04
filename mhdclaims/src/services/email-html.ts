@@ -144,9 +144,10 @@ function bodyHtml(text: string, buttons: Map<string, string>, allowed: LinkCheck
   return html`${blocks}`;
 }
 
+// Not "because you filed": the team opens most claims on the claimant's behalf.
 const footerText = (claimNumber: string): string =>
   claimNumber.trim()
-    ? `You're receiving this because you filed claim ${claimNumber.trim()} with ${BRAND}.`
+    ? `You're receiving this because of your claim ${claimNumber.trim()} with ${BRAND}.`
     : `You're receiving this because a claim was filed with ${BRAND} using this email address.`;
 const REPLY_NOTE = 'Replies to this email go to our claims team.';
 

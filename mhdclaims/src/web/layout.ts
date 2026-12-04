@@ -40,11 +40,13 @@ function asset(path: string): string {
   return v ? `/static/${path}?v=${v}` : `/static/${path}`;
 }
 
+// Managing a claim comes first: the team opens most claims, and claimants come
+// here to follow one up. Filing a new claim is the second way in.
 const NAV: Array<[string, string]> = [
-  ['/start-a-claim', 'Start a claim'],
+  ['/find-my-claim', 'Manage your claim'],
+  ['/start-a-claim', 'File a claim'],
   ['/how-it-works', 'How it works'],
   ['/faq', 'FAQ'],
-  ['/find-my-claim', 'Find my claim'],
 ];
 
 export function page(o: PageOptions): string {

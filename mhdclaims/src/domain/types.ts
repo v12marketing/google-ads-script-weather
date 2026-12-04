@@ -51,6 +51,19 @@ export interface Claim {
   // The claimant's signing link for the open document, when HighLevel gives one.
   settlementSignUrl: string | null;
   paymentDetailsReceivedAt: string | null;
+  // The retailer the claim is for (columns.client) and what was damaged
+  // (columns.damageType), as the board shows them. Null when not set or not configured.
+  clientName: string | null;
+  damageType: string | null;
+  // No-response reminder (services/no-response.ts). When the status last became
+  // more_info_needed, when the claimant last wrote or uploaded anything, when
+  // they were reminded, and when the claim was closed for want of a reply.
+  awaitingSince: string | null;
+  lastClaimantActivityAt: string | null;
+  noResponseRemindedAt: string | null;
+  closedForNoResponseAt: string | null;
+  // When the claimant accepted the terms on the claim page.
+  termsAcceptedAt: string | null;
   receivedAt: string; // ISO timestamp
   updatedAt: string;
 }
@@ -89,7 +102,18 @@ export interface ClaimFile {
 
 // Template slots the team can edit. Status templates are keyed by StatusKey;
 // the rest are fixed events.
-export const EVENT_TEMPLATE_KEYS = ['confirmation', 'new_message', 'login_code', 'claim_links', 'status_reply'] as const;
+export const EVENT_TEMPLATE_KEYS = [
+  'confirmation',
+  'new_message',
+  'login_code',
+  'claim_links',
+  'status_reply',
+  // Sent instead of the confirmation to claimants whose claim the team opened.
+  'invitation',
+  // More info needed, and no reply: a reminder, then the claim is closed.
+  'no_response_reminder',
+  'closed_no_response',
+] as const;
 export type EventTemplateKey = (typeof EVENT_TEMPLATE_KEYS)[number];
 export type TemplateKey = StatusKey | EventTemplateKey;
 
@@ -98,7 +122,7 @@ export interface MessageTemplate {
   emailSubject: string;
   emailBody: string; // plain text with {{vars}}; rendered to simple HTML
   sms: string; // empty = no SMS for this event
-  portalText: string; // "what happens next" shown on the claim page (status keys only)
+  portalText: string; // "what happens next" shown on the claim page (status keys and closed_no_response only)
 }
 
 // Variables available to every template. Missing values render as ''.
@@ -115,4 +139,8 @@ export interface TemplateVars {
   message: string;
   code: string;
   claimList: string;
+  // The retailer the claim is for ('' when not set).
+  clientName: string;
+  // Date the claim will be closed if the claimant doesn't reply (no-response reminder only).
+  closeDate: string;
 }

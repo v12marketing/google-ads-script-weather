@@ -223,7 +223,7 @@ Create these columns (titles are up to you; the **type** matters):
 | Column | Type | `board.json` key | Notes |
 | --- | --- | --- | --- |
 | Item name | (built in) | | Claimant's full name, from the form. First word is used as first name. |
-| Claim number | Text | `columns.claimNumber` | Written by the integration (`HDC-000123`). Don't edit. |
+| Claim number | Text | `columns.claimNumber` | The integration writes our number (`HDC-000123`). To use the retailer's own claim number instead, type it here, before or after the item is created: the claim takes it if it is 2 to 40 letters, numbers, spaces or `- _ / . #` (a number starting `HDC` must be exactly one of ours) and no other claim has it (an update on the item confirms it). Capitals and extra spaces don't matter. Otherwise, or if you clear it, our number is put back and an update says why. Emails sent after the change use the new number; a payment form link sent before it no longer verifies (the claim page always has the current one). |
 | Status | Status | `columns.status` | Labels below. |
 | Email | Email | `columns.email` | |
 | Phone | Phone | `columns.phone` | |
@@ -237,8 +237,23 @@ Create these columns (titles are up to you; the **type** matters):
 | Claim link | Text | `columns.portalLink` | Optional. The claimant's private link, so the team can resend it. Treat it like a password. |
 | Shared documents | Files | `sharedFileColumns` | Anything placed here **appears on the claim page**. Add more shared columns if useful (e.g. "Shared photos"). |
 
-Any other Files column (estimates, internal notes, invoices) is internal: the
-integration never reads it and the claimant never sees it.
+Optional columns. Each can be left out of `board.json` (delete its key); the
+service then works as it does without it. `npm run monday:setup -- check`
+checks the type of each one that is configured.
+
+| Column | Type | `board.json` key | Notes |
+| --- | --- | --- | --- |
+| Client | Status, Dropdown or Text | `columns.client` | The retailer the claim is for (My Home Delivery, Bob's, ...). Read only; available in templates as `{{clientName}}`. |
+| Damage type | Status, Dropdown or Text | `columns.damageType` | Read only. Shown on the claim page under the claim number ("Damage type: ..."). |
+| Estimates | Files | `columns.estimates` | Repair estimates. **The claimant sees it**: the team's estimates and the ones the claimant adds on the claim page (which asks "What are you adding?") are listed together under Estimates. |
+| Adjuster | People | `columns.adjuster` | Who is notified when the claimant writes in or uploads. Empty: the people in `notifyUserIds` are. |
+| Reply flag | Status | `columns.replyFlag` | Set to `replyFlagLabel` (default **New reply**) whenever the claimant writes in or uploads. Create that label on the column; the team clears it. |
+| Source | Text | `columns.source` | Where the claim came from. Items whose Source is `claimForm.sourceValue` (default **Claim form**, any capitals) came from the claim form and get its confirmation; every other new item was opened by the team and gets the **invitation** email instead (section 5.4). Without this column every new item gets the confirmation. |
+| No contact | Checkbox | `columns.noContact` | While ticked, the invitation is not sent (an update on the item says so). Untick it to send it. |
+| Terms accepted | Date | `columns.termsAccepted` | Written by the integration when the claimant accepts the terms on the claim page. |
+
+Any other Files column (internal notes, invoices) is internal: the integration
+never reads it and the claimant never sees it.
 
 **Status labels.** Create a label for each claimant-facing stage. The suggested
 set (matching `config/board.example.json`):
@@ -247,12 +262,12 @@ set (matching `config/board.example.json`):
 | --- | --- | --- |
 | New | received | Nothing extra (the confirmation goes out when the claim arrives) |
 | Under review | under_review | "Being reviewed" email/SMS |
-| More info needed | more_info_needed | "We need more information" email/SMS |
+| More info needed | more_info_needed | "We need more information" email/SMS. With no reply for `NO_RESPONSE_REMINDER_DAYS` (7), a reminder; with none `NO_RESPONSE_CLOSE_DAYS` (7) after that, the integration sets the Closed label (below) |
 | Estimate in progress | estimate_in_progress | "Preparing your estimate" |
 | Settlement offered | settlement_offered | Offer email/SMS **and the settlement document for e-signature** |
 | Settlement signed | settlement_signed | Payment form link (set by the integration when the signature is verified) |
 | Payment sent | payment_sent | "Payment sent" |
-| Closed | closed | "Claim closed" |
+| Closed | closed | "Claim closed" (or, when the integration closed it for no reply, "Closed for no reply") |
 | Denied | denied | "Not approved" |
 
 You may add internal labels (e.g. "Waiting on carrier"); labels not listed in
@@ -263,12 +278,24 @@ You may add internal labels (e.g. "Waiting on carrier"); labels not listed in
 starting with `To claimant:`; the rest of the text is emailed (and texted, if they
 opted in) with their claim link. Updates without that prefix stay internal.
 Claimant replies (claim page, email, SMS) appear as updates starting
-`From claimant`.
+`From claimant`, notify the claim's Adjuster (or `notifyUserIds`) and set the
+Reply flag column to **New reply**, when those columns exist.
+
+**No reply.** A claim set to More info needed that hears nothing back (no
+message, reply or upload from the claimant) gets a reminder email and text
+after `NO_RESPONSE_REMINDER_DAYS` days, giving the date it will close; an update
+on the item says so. If there is still no reply `NO_RESPONSE_CLOSE_DAYS` days
+later, the integration sets the first label mapped to `closed` and posts
+"Closed automatically: no reply from the claimant within N days." The claimant
+gets the "Closed for no reply" message, which invites them to reply if they
+still want the claim reviewed. Changing the status at any point stops it.
 
 > Every item created on the claims board, by the form, by hand or by import, is
-> treated as a new claim and its email address gets a confirmation. Use your own
-> addresses when testing, and import historic claims only after talking to the
-> developer.
+> treated as a new claim. Without a Source column its email address gets the
+> confirmation at once. With one, items the team opens get the invitation
+> `INVITE_DELAY_MINUTES` (10) after they are created, so fill in the retailer's
+> claim number, the client and No contact in that time. Use your own addresses
+> when testing, and import historic claims only after talking to the developer.
 
 ### 5.3 Finding ids
 
@@ -277,7 +304,8 @@ Claimant replies (claim page, email, SMS) appear as updates starting
   **Developer mode** > Activate. Then each column's menu (the `...` on its header)
   shows the column id (e.g. `text_mkq1a2b3`) with a copy button.
 - **User ids** (for `notifyUserIds`, the people notified when a claimant writes in
-  or uploads): open the person's profile; the address ends in `/users/<number>`.
+  or uploads on a claim with no Adjuster): open the person's profile; the address
+  ends in `/users/<number>`.
 
 ### 5.4 Claim form (WorkForm)
 
@@ -299,6 +327,14 @@ On the claims board: **+ Add view > Form**. Questions, in this order:
    > frequency varies. Message and data rates may apply. Reply STOP to cancel or
    > HELP for help. Texts are not required to file a claim. SMS terms and Privacy
    > Policy: homedeliveryclaims.com/terms and homedeliveryclaims.com/privacy
+
+8. **Source** (only with the optional Source column): a Short text question
+   mapped to the Source column, **hidden**, with the pre-fill lookup name
+   `source`. Add `&source=Claim%20form` to `claimForm.embedUrl` in `board.json`
+   (the value must match `claimForm.sourceValue`), so every form submission says
+   it came from the form. Items without it are taken to be opened by the team
+   and get the invitation instead of the confirmation. (If the answer reaches
+   the item late, the claimant still gets the confirmation, a few minutes late.)
 
 Form settings:
 - Require login: **off**. reCAPTCHA: **on**.
@@ -472,6 +508,10 @@ Summary:
 | `HIGHLEVEL_EMAIL_FROM`, `HIGHLEVEL_EMAIL_FROM_NAME` | step 6.3 |
 | `HIGHLEVEL_SETTLEMENT_TEMPLATE_ID`, `HIGHLEVEL_USER_ID` | step 6.4 |
 | `SMS_ENABLED` | `false` until section 10 is done |
+| `INVITE_DELAY_MINUTES` | optional, default `10`: how long after a team-opened item is created its invitation goes out |
+| `NO_RESPONSE_REMINDER_DAYS` | optional, default `7`: reminder after this many days on More info needed with no reply; `0` turns reminders and automatic closing off |
+| `NO_RESPONSE_CLOSE_DAYS` | optional, default `7`: days after the reminder before the claim is closed |
+| `REQUIRE_TERMS_ACCEPTANCE` | optional, default `true`: claimants accept the terms (and choose texts) the first time they open their claim page |
 
 `/opt/hdc/config/board.json` (`nano /opt/hdc/config/board.json`), replacing the
 example values:
@@ -479,11 +519,13 @@ example values:
 | Key | Value |
 | --- | --- |
 | `claimsBoardId`, `claimsBoardUrl` | step 5.2 / 5.3 (the URL is the board's address, for links on the admin page) |
-| `columns.*` | column ids from 5.3 (delete optional keys you don't use) |
+| `columns.*` | column ids from 5.3 (delete optional keys you don't use, including the optional columns in 5.2) |
 | `sharedFileColumns` | ids of the shared Files columns |
 | `statuses` | `"Label on the board": "status key"` for every claimant-facing label |
 | `settlementSignedLabel` | the label the integration sets after signing (`Settlement signed`) |
 | `claimForm.embedUrl` | step 5.4 |
+| `claimForm.sourceValue` | optional, default `Claim form`: what the form puts in the Source column (5.4) |
+| `replyFlagLabel` | optional, default `New reply`: the Reply flag label the integration sets |
 | `paymentForm.url`, `claimNumberParam`, `signatureParam` | step 5.5 |
 | `paymentBoard` | step 5.5 (board id, Claim number / Reference / Verification column ids, the two labels), or remove the whole block |
 | `claimantMessagePrefix` | `To claimant:` |
@@ -527,11 +569,13 @@ docker compose exec app node dist/scripts/monday-setup.js webhooks
 
 `check` must end with "All checks passed" (fix `board.json` and
 `docker compose restart app` until it does). `webhooks` registers: new items,
-status changes, the claimant-visible file columns, the email and phone columns
-(so a corrected address reaches the claim page and HighLevel straight away) and
-updates on the claims board, plus new items on the payment board. It is safe to
-re-run, and must be re-run after changing `WEBHOOK_SECRET`, `PUBLIC_BASE_URL`, the
-status, email or phone column or the file columns in `board.json`. The ids it
+status changes, the claimant-visible file columns (Estimates included), the
+email and phone columns (so a corrected address reaches the claim page and
+HighLevel straight away), the claim number column (so a retailer's number typed
+there is taken up), the No contact column and updates on the claims board, plus
+new items on the payment board. It is safe to re-run, and must be re-run after
+changing `WEBHOOK_SECRET`, `PUBLIC_BASE_URL`, the status, email, phone, claim
+number or No contact column or the file columns in `board.json`. The ids it
 creates are kept in the data volume.
 
 And the HighLevel check (should end "All checks passed"):
@@ -717,9 +761,15 @@ text, and texting STATUS should get a reply.
         claim link.
   - [ ] Open the claim link in a new browser, request the code, sign in. Your
         photo is shown.
+  - [ ] The first time, the claim page asks you to accept the terms (and offers
+        texts); the Terms accepted date appears on the item.
   - [ ] Send a message and upload a file on the claim page: an update and the file
-        appear on the Monday item; the people in `notifyUserIds` get a
-        notification.
+        appear on the Monday item; the Adjuster (or the people in `notifyUserIds`)
+        get a notification and Reply flag shows New reply.
+  - [ ] Create an item by hand (Source empty) and type a retailer claim number
+        into it within a minute: about 10 minutes later the invitation email
+        arrives with that number. Tick No contact on another one: no email, and an
+        update says so.
   - [ ] Upload 8 or more phone photos in one go: all of them appear.
   - [ ] Post `To claimant: hello` on the item: the email arrives and the message
         shows on the claim page.

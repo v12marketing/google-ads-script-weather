@@ -4,7 +4,7 @@ import type { Db } from '../db/index.js';
 import type { Repo } from '../db/repo.js';
 import type { HighLevelApi, HighLevelEvent } from '../adapters/highlevel/types.js';
 import type { MondayApi, MondayEvent } from '../adapters/monday/types.js';
-import type { Claim, ClaimFile, ClaimMessage, MessageTemplate, TemplateKey, TemplateVars } from '../domain/types.js';
+import type { Claim, ClaimFile, ClaimMessage, MessageTemplate, StatusKey, TemplateKey, TemplateVars } from '../domain/types.js';
 import type { FileStore } from './storage.js';
 import type { JobQueue, Logger } from './jobs.js';
 
@@ -37,6 +37,13 @@ export const JOB = {
   portalMessageToMonday: 'claim.portal_message_to_monday',
   // Claimant uploaded on the portal: attach it to the Monday file column.
   uploadToMonday: 'claim.upload_to_monday',
+  // INVITE_DELAY_MINUTES after a claim the team opened arrived: invite the claimant.
+  claimInvitation: 'claim.invitation_due',
+  // More info needed and no reply: remind the claimant, then close the claim.
+  noResponseReminder: 'claim.no_response_reminder',
+  noResponseClose: 'claim.no_response_close',
+  // Claimant accepted the terms on the portal: write the date and texts choice to Monday.
+  termsToMonday: 'claim.terms_to_monday',
 } as const;
 
 export interface TokenService {
@@ -99,8 +106,17 @@ export interface IntakeService {
   // Refreshes the cached claim from the board (contact fields, status, amounts).
   // Finishes an intake that didn't complete. When the email or phone changed, the
   // HighLevel contact is synced again, and a changed email forgets the browsers
-  // trusted for the claim and retires its unused login codes.
+  // trusted for the claim and retires its unused login codes. A claim number the
+  // team typed into the Claim # column is adopted (or, if it can't be used, ours
+  // is written back), and an invitation held back by No contact goes out once
+  // the box is unticked.
   refreshClaim(itemId: string): Promise<Claim | null>;
+  // Job body: the invitation delay for a claim the team opened is over. Re-reads
+  // the item and invites the claimant (unless No contact is ticked).
+  handleInvitationDue(itemId: string): Promise<void>;
+  // The claim was opened by the team (columns.source configured and the item
+  // didn't come from the claim form): it gets the invitation, not the confirmation.
+  openedByTeam(itemId: string): boolean;
 }
 
 export interface StatusService {
@@ -148,8 +164,10 @@ export interface FileService {
   // Mirrors the shared/claimant-visible file columns of the item into the cache.
   syncFiles(itemId: string): Promise<void>;
   // Claimant upload from the portal. Stored at once; attached to Monday in a job.
-  addClaimantUpload(claim: Claim, file: { name: string; mimeType: string; data: Buffer }): Promise<ClaimFile>;
-  // Job body for addClaimantUpload: attaches the file to the claimant-uploads column.
+  // estimate: a repair estimate, attached to the estimates column when there is one.
+  addClaimantUpload(claim: Claim, file: { name: string; mimeType: string; data: Buffer }, opts?: { estimate?: boolean }): Promise<ClaimFile>;
+  // Job body for addClaimantUpload: attaches the file to the claimant-uploads column
+  // (or the estimates column).
   attachUploadToMonday(fileId: number): Promise<void>;
   read(file: ClaimFile): Promise<Buffer>;
 }
@@ -182,11 +200,35 @@ export interface AuthService {
   newDeviceId(): string;
   csrfToken(deviceId: string, itemId: string): string;
   checkCsrf(deviceId: string, itemId: string, token: string | undefined): boolean;
-  // "Find my claim": emails links for every claim on the address. Always resolves
+  // "Manage your claim" by email address: emails links for every claim on it. Always resolves
   // the same way whether or not the email is known, and before the email is
   // delivered (it is sent in the background; failures are logged), so response
   // time reveals nothing. In-process fakes have sent it by the time it resolves.
   sendClaimLinks(email: string): Promise<void>;
+  // "Manage your claim" by claim number: emails that claim's link to the claim's
+  // own email address. Same discipline as sendClaimLinks: the same answer and
+  // timing whether or not the number exists, limited per claim number.
+  sendClaimLinkForNumber(claimNumber: string): Promise<void>;
+}
+
+export interface NoResponseService {
+  // Called by the status handler once the claim's status is cached: more info
+  // needed starts the wait (and queues the reminder); any other status ends a
+  // "closed for no reply" that no longer applies. Local only, once per eventKey.
+  statusChanged(claim: Claim, key: StatusKey, eventKey: string): Claim;
+  // Job bodies. Each does nothing unless the claim is still waiting on the same
+  // "more info needed" (awaitingSince) with no reply from the claimant since.
+  handleReminderDue(p: { itemId: string; awaitingSince: string }): Promise<void>;
+  handleCloseDue(p: { itemId: string; awaitingSince: string }): Promise<void>;
+}
+
+export interface TermsService {
+  // The claimant accepted the terms on the claim page. smsOptIn: their texts
+  // choice (null when they weren't asked: no phone on the claim). Recorded at
+  // once; the board is updated by a job.
+  accept(claim: Claim, o: { smsOptIn: boolean | null }): Claim;
+  // Job body: writes the acceptance date and a changed texts choice to the item.
+  syncToMonday(p: { itemId: string; smsOptIn: boolean | null }): Promise<void>;
 }
 
 export interface Services {
@@ -200,6 +242,8 @@ export interface Services {
   messaging: MessagingService;
   files: FileService;
   auth: AuthService;
+  noResponse: NoResponseService;
+  terms: TermsService;
 }
 
 export type AppContext = CoreContext & { services: Services };

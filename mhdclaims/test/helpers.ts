@@ -1,4 +1,4 @@
-import { parseBoardConfig, type BoardConfig } from '../src/board-config.js';
+import { parseBoardConfig, type BoardConfig, type BoardConfigInput } from '../src/board-config.js';
 import { testConfig, type AppConfig } from '../src/config.js';
 import { buildContext } from '../src/context.js';
 import { openDb } from '../src/db/index.js';
@@ -10,6 +10,16 @@ import boardExample from '../config/board.example.json' with { type: 'json' };
 
 export const silentLog = { info() {}, warn() {}, error() {} };
 
+// Optional board columns added after launch. The example config lists them, but
+// the test board leaves them out unless a test asks for them (`columns`), so
+// every other test sees the board as it was set up at launch.
+export const OPTIONAL_COLUMNS = ['client', 'damageType', 'estimates', 'adjuster', 'replyFlag', 'source', 'noContact', 'termsAccepted'] as const;
+export type OptionalColumn = (typeof OPTIONAL_COLUMNS)[number];
+// Their ids in config/board.example.json.
+export const EXAMPLE_COLUMNS: Record<OptionalColumn, string> = Object.fromEntries(
+  OPTIONAL_COLUMNS.map((k) => [k, (boardExample.columns as Record<string, string>)[k]!]),
+) as Record<OptionalColumn, string>;
+
 export interface TestEnv {
   ctx: AppContext;
   monday: FakeMonday;
@@ -19,9 +29,14 @@ export interface TestEnv {
   config: AppConfig;
 }
 
-export function makeTestEnv(opts: { config?: Partial<AppConfig>; board?: Partial<BoardConfig> } = {}): TestEnv {
+export function makeTestEnv(
+  opts: { config?: Partial<AppConfig>; board?: Partial<BoardConfigInput>; columns?: OptionalColumn[] | 'all' } = {},
+): TestEnv {
   const config = testConfig(opts.config);
-  const board = parseBoardConfig({ ...structuredClone(boardExample), ...opts.board });
+  const wanted = new Set<string>(opts.columns === 'all' ? OPTIONAL_COLUMNS : (opts.columns ?? []));
+  const example = structuredClone(boardExample) as BoardConfigInput;
+  for (const k of OPTIONAL_COLUMNS) if (!wanted.has(k)) delete example.columns[k];
+  const board = parseBoardConfig({ ...example, ...opts.board });
   const monday = new FakeMonday(config.MONDAY_INTEGRATION_USER_ID);
   const highlevel = new FakeHighLevel();
   const store = new MemoryFileStore();
@@ -32,7 +47,7 @@ export function makeTestEnv(opts: { config?: Partial<AppConfig>; board?: Partial
 // Adds an item shaped like a claim-form submission to the fake claims board.
 export function addClaimItem(
   env: TestEnv,
-  o: { name?: string; email?: string; phone?: string; smsOptIn?: boolean; status?: string; amount?: number } = {},
+  o: { name?: string; email?: string; phone?: string; smsOptIn?: boolean; status?: string; amount?: number; source?: string } = {},
 ) {
   const c = env.board.columns;
   return env.monday.addItem(env.board.claimsBoardId, o.name ?? 'Jane Doe', {
@@ -41,5 +56,7 @@ export function addClaimItem(
     [c.smsOptIn]: { type: 'checkbox', text: o.smsOptIn === false ? '' : 'v', value: o.smsOptIn === false ? null : '{"checked":"true"}' },
     [c.status]: { type: 'status', text: o.status ?? 'New' },
     ...(c.amountClaimed ? { [c.amountClaimed]: { type: 'numbers', text: String(o.amount ?? 1250) } } : {}),
+    // Where it came from (only with the source column), e.g. the claim form's sourceValue.
+    ...(c.source && o.source !== undefined ? { [c.source]: { type: 'text', text: o.source } } : {}),
   });
 }

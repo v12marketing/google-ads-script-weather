@@ -7,7 +7,7 @@ import { onceFor } from './claim-fields.js';
 import { JOB, type CoreContext, type FileService, type Services } from './contracts.js';
 import { ClaimantInputError } from './errors.js';
 import { PermanentJobError } from './jobs.js';
-import { notifyTeam } from './messaging.js';
+import { alertTeam } from './team-alerts.js';
 
 export { ClaimantInputError } from './errors.js';
 
@@ -160,6 +160,12 @@ const isCopyOf = (meta: MondayAsset | undefined, f: ClaimFile): boolean =>
 export function createFileService(ctx: CoreContext, _services: Services): FileService {
   const { board, config, db, repo, jobs, monday, store, log } = ctx;
 
+  // The columns claimant uploads go to: claimant uploads, and repair estimates
+  // (to the estimates column when there is one). An upload's row carries its
+  // column from the start; null (older rows) means the claimant-uploads column.
+  const uploadColumnOf = (f: ClaimFile): string => f.columnId ?? board.columns.claimantUploads;
+  const isEstimate = (f: ClaimFile): boolean => !!board.columns.estimates && f.columnId === board.columns.estimates;
+
   async function assetMeta(ids: string[]): Promise<Map<string, MondayAsset>> {
     const out = new Map<string, MondayAsset>();
     for (let i = 0; i < ids.length; i += ASSET_BATCH) {
@@ -244,7 +250,7 @@ export function createFileService(ctx: CoreContext, _services: Services): FileSe
     const meta = await assetMeta(missing);
     // Claimant uploads sent to Monday but not yet linked to their asset (the
     // attach failed ambiguously, or is still finishing). Their copy in the
-    // claimant-uploads column is linked by attachUploadToMonday, not mirrored again.
+    // column they went to is linked by attachUploadToMonday, not mirrored again.
     const unlinked = repo
       .listFiles(itemId)
       .filter((f) => f.source === 'claimant' && !f.mondayAssetId && repo.isEventProcessed(uploadAttemptKey(f.id)));
@@ -252,13 +258,11 @@ export function createFileService(ctx: CoreContext, _services: Services): FileSe
     let failure: unknown = null;
     for (const assetId of missing) {
       const col = current.get(assetId)!;
-      if (col.columnId === board.columns.claimantUploads) {
-        const i = unlinked.findIndex((f) => isCopyOf(meta.get(assetId), f));
-        if (i >= 0) {
-          log.info({ itemId, assetId, fileId: unlinked[i]!.id }, 'files: asset is a claimant upload still being attached, not mirrored');
-          unlinked.splice(i, 1);
-          continue;
-        }
+      const i = unlinked.findIndex((f) => uploadColumnOf(f) === col.columnId && isCopyOf(meta.get(assetId), f));
+      if (i >= 0) {
+        log.info({ itemId, assetId, fileId: unlinked[i]!.id }, 'files: asset is a claimant upload still being attached, not mirrored');
+        unlinked.splice(i, 1);
+        continue;
       }
       try {
         await mirror(itemId, assetId, col, meta.get(assetId));
@@ -299,7 +303,11 @@ export function createFileService(ctx: CoreContext, _services: Services): FileSe
     return candidates.find((a) => isCopyOf(meta.get(a), f)) ?? null;
   }
 
-  async function addClaimantUpload(claim: Claim, file: { name: string; mimeType: string; data: Buffer }): Promise<ClaimFile> {
+  async function addClaimantUpload(
+    claim: Claim,
+    file: { name: string; mimeType: string; data: Buffer },
+    opts: { estimate?: boolean } = {},
+  ): Promise<ClaimFile> {
     const data = file.data;
     if (!Buffer.isBuffer(data) || data.length === 0) {
       throw new ClaimantInputError('That file is empty. Please choose another file.', 'empty_file');
@@ -334,7 +342,8 @@ export function createFileService(ctx: CoreContext, _services: Services): FileSe
         const added = repo.addFile({
           itemId: claim.itemId,
           source: 'claimant',
-          columnId: null,
+          // A repair estimate goes to the estimates column; without one, it is an upload like any other.
+          columnId: opts.estimate && board.columns.estimates ? board.columns.estimates : null,
           mondayAssetId: null,
           name,
           mimeType: MIME_BY_EXT[ext]!,
@@ -343,6 +352,8 @@ export function createFileService(ctx: CoreContext, _services: Services): FileSe
         });
         if (!added) throw new Error('Claimant upload was not recorded');
         jobs.enqueue(JOB.uploadToMonday, { fileId: added.id }, { dedupeKey: `claimant-upload:${added.id}` });
+        // The claimant's latest activity (services/no-response.ts).
+        repo.updateClaim(claim.itemId, { lastClaimantActivityAt: added.createdAt });
         return added;
       })();
       log.info({ itemId: claim.itemId, fileId: f.id, sizeBytes: f.sizeBytes }, 'files: claimant uploaded a file');
@@ -363,7 +374,7 @@ export function createFileService(ctx: CoreContext, _services: Services): FileSe
     if (!claim) throw new PermanentJobError(`No claim for file ${fileId}`);
 
     if (!f.mondayAssetId) {
-      const columnId = board.columns.claimantUploads;
+      const columnId = uploadColumnOf(f);
       const attemptKey = uploadAttemptKey(f.id);
       // A retry: the last attempt may have landed even though it failed. Link
       // that asset rather than put a second copy on the item.
@@ -387,10 +398,15 @@ export function createFileService(ctx: CoreContext, _services: Services): FileSe
     }
 
     const key = `claimant-upload:${f.id}`;
+    const estimate = isEstimate(f);
     await onceFor(ctx, `${key}:update`, (once) =>
-      monday.createUpdate(f.itemId, `<p>Claimant added ${escapeHtml(f.name)} on the claim page.</p>`, once),
+      monday.createUpdate(
+        f.itemId,
+        estimate ? `<p>Claimant added a repair estimate, ${escapeHtml(f.name)}, on the claim page.</p>` : `<p>Claimant added ${escapeHtml(f.name)} on the claim page.</p>`,
+        once,
+      ),
     );
-    await notifyTeam(ctx, claim, key, `${claim.claimNumber}: new file from the claimant`);
+    await alertTeam(ctx, claim, key, `${claim.claimNumber}: ${estimate ? 'new repair estimate' : 'new file'} from the claimant`);
   }
 
   return {

@@ -31,11 +31,11 @@ export const smsOptInNote = (): Html => html`<p>
 </p>
 <p class="small">See our <a href="/terms#sms-terms">SMS terms</a> and <a href="/privacy">Privacy Policy</a>.</p>`;
 
-export const ctaBand = (heading = 'Ready to file your claim?'): Html => html`<section class="cta-band" aria-labelledby="cta-title">
+export const ctaBand = (heading = 'Already have a claim with us?'): Html => html`<section class="cta-band" aria-labelledby="cta-title">
   <h2 id="cta-title">${heading}</h2>
-  <p>File online, from your phone or computer. You can add more photos and documents later.</p>
+  <p>Enter your claim number and we'll email you a private link to your claim page. No claim yet? You can file one online, from your phone or computer.</p>
   <div class="actions actions-center">
-    <a class="btn btn-primary btn-lg" href="/start-a-claim">Start a claim</a>
-    <a class="btn btn-on-dark btn-lg" href="/find-my-claim">Find my claim</a>
+    <a class="btn btn-primary btn-lg" href="/find-my-claim">Manage your claim</a>
+    <a class="btn btn-on-dark btn-lg" href="/start-a-claim">File a claim</a>
   </div>
 </section>`;

@@ -1,5 +1,6 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { nowIso } from '../db/index.js';
+import { normaliseClaimNumber } from '../domain/claim-number.js';
 import type { Claim } from '../domain/types.js';
 import { html } from '../web/html.js';
 import { addSystemMessageOnce, columnText, onceFor } from './claim-fields.js';
@@ -17,11 +18,15 @@ const RECHECK_DELAYS_MS = [30_000, 90_000, 180_000];
 export function createPaymentService(ctx: CoreContext, _services: Services): PaymentService {
   const { board, db, repo, monday, jobs, log } = ctx;
 
-  const normalise = (claimNumber: string): string => claimNumber.trim().toUpperCase();
+  const normalise = normaliseClaimNumber;
 
   // Bound to the claim's link version, so "Replace the claim link" also retires
   // the payment form link sent with the old one. Version 1 (never replaced)
   // signs the claim number alone, as links sent before versioning did.
+  // Bound to the claim number too: a payment link sent before the team changed
+  // the claim's number (intake.ts adopts a retailer's number typed on the board)
+  // no longer verifies, and its submission is labelled for checking. The claim
+  // page always links the current one.
   function paymentSignature(claimNumber: string, tokenVersion?: number): string {
     const n = normalise(claimNumber);
     const version = tokenVersion ?? repo.getClaimByNumber(n)?.tokenVersion ?? 1;

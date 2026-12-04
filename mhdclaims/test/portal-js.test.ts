@@ -263,3 +263,18 @@ describe('portal.js uploads', () => {
     expect(t.submit()).toBe(true);
   });
 });
+
+describe('portal.js upload choice', () => {
+  it('sends "What are you adding?" with each file when the page offers it', async () => {
+    const t = setup();
+    const estimate = new FakeEl('input');
+    estimate.value = 'estimate';
+    t.form.selectors['input[name="kind"]:checked'] = estimate;
+    t.choose([file('quote.png', 100)]);
+    expect(t.submit()).toBe(false);
+    await vi.waitFor(() => expect(t.location.assign).toHaveBeenCalled());
+    expect(t.fetchCalls.map((c) => c.entries.map(([k, v]) => [k, v instanceof File ? v.name : v]))).toEqual([
+      [['_csrf', 'csrf-token'], ['kind', 'estimate'], ['files', 'quote.png']],
+    ]);
+  });
+});

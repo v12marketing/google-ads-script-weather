@@ -79,7 +79,7 @@ export function howItWorksPage(): PublicPage {
     </ul>
     <p>There's no account or password. The first time you open your claim page on a new phone, computer or browser, we email
       a one-time 6-digit code to the address on your claim. It expires after 10 minutes. After that, the device is remembered.</p>
-    <p class="small muted">Please don't forward our emails or share your link. Lost it? Use <a href="/find-my-claim">Find my claim</a>.</p>
+    <p class="small muted">Please don't forward our emails or share your link. Lost it? Use <a href="/find-my-claim">Manage your claim</a>.</p>
   </div>
   <div class="card">
     <h2>${icon('chat', 'icon heading-icon')} Staying in touch</h2>

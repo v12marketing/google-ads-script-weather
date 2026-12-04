@@ -112,6 +112,16 @@
 
 .private-note { text-align: center; }
 
+.claim-detail { margin: 6px 0 0; }
+
+/* Checkboxes and radio buttons with their label beside them (terms page, upload choice). */
+.check { display: flex; align-items: flex-start; gap: 10px; margin: 0 0 12px; cursor: pointer; }
+.check input { flex: none; width: 20px; height: 20px; margin: 2px 0 0; accent-color: var(--accent-strong); }
+.check-hint { margin: -6px 0 16px 30px; }
+.choice { border: 0; margin: 0 0 12px; padding: 0; min-width: 0; }
+.choice legend { font-weight: 600; margin-bottom: 8px; padding: 0; }
+.choice .check { margin-bottom: 6px; }
+
 @media (min-width: 720px) {
   .claim-page .card { padding: 22px 24px; }
 }

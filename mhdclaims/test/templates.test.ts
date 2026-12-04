@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { EVENT_TEMPLATE_KEYS, STATUS_KEYS, type Claim, type TemplateVars } from '../src/domain/types.js';
 import type { PaymentService } from '../src/services/contracts.js';
 import { renderEmailHtml, renderEmailText } from '../src/services/email-html.js';
-import { DEFAULT_TEMPLATES, TEMPLATE_VAR_NAMES, formatDate, formatMoney } from '../src/services/templates.js';
+import { DEFAULT_TEMPLATES, PORTAL_TEXT_EVENT_KEYS, TEMPLATE_VAR_NAMES, formatDate, formatMoney } from '../src/services/templates.js';
 import { makeTestEnv, type TestEnv } from './helpers.js';
 
 let seq = 5000;
@@ -46,6 +46,8 @@ const LONG_VARS: TemplateVars = {
   message: 'A message',
   code: '123456',
   claimList: 'HDC-000123',
+  clientName: 'My Home Delivery',
+  closeDate: 'October 29, 2026',
 };
 
 const ALL_KEYS = [...STATUS_KEYS, ...EVENT_TEMPLATE_KEYS];
@@ -81,7 +83,11 @@ describe('default templates', () => {
       expect(t.sms.trim(), key).not.toBe('');
       expect(t.portalText.trim(), key).not.toBe('');
     }
-    for (const key of EVENT_TEMPLATE_KEYS) expect(DEFAULT_TEMPLATES[key].portalText, key).toBe('');
+    // Event templates have no claim page text, except the ones shown in place of a status's.
+    for (const key of EVENT_TEMPLATE_KEYS) {
+      if (PORTAL_TEXT_EVENT_KEYS.has(key)) expect(DEFAULT_TEMPLATES[key].portalText.trim(), key).not.toBe('');
+      else expect(DEFAULT_TEMPLATES[key].portalText, key).toBe('');
+    }
   });
 
   it('puts the claim number and the private link with a do-not-forward note in every email', () => {
@@ -181,6 +187,8 @@ describe('template vars', () => {
       message: 'Hello',
       code: '',
       claimList: '',
+      clientName: '',
+      closeDate: '',
     });
   });
 
@@ -273,7 +281,7 @@ describe('email rendering', () => {
     expect(out).toMatch(new RegExp(`<a href="${portalUrl}"[^>]*>View your claim</a>`));
     expect(out).not.toContain('onmouseover="');
     expect(out).toContain('Home Delivery Claims');
-    expect(out).toContain('You&#39;re receiving this because you filed claim HDC-000001 with Home Delivery Claims.');
+    expect(out).toContain('You&#39;re receiving this because of your claim HDC-000001 with Home Delivery Claims.');
   });
 
   it('renders listed button URLs and login codes, and keeps inline claim links as links', () => {
@@ -294,7 +302,7 @@ describe('email rendering', () => {
   it('produces a plain-text version with the same footer', () => {
     const text = renderEmailText({ subject: 's', bodyText: 'Hello\r\n\r\nWorld\n', claimNumber: 'HDC-000002' });
     expect(text).toBe(
-      "Hello\n\nWorld\n\n--\nYou're receiving this because you filed claim HDC-000002 with Home Delivery Claims.\nReplies to this email go to our claims team.\n",
+      "Hello\n\nWorld\n\n--\nYou're receiving this because of your claim HDC-000002 with Home Delivery Claims.\nReplies to this email go to our claims team.\n",
     );
   });
 });

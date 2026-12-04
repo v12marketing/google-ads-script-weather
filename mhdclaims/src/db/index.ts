@@ -172,6 +172,21 @@ const MIGRATIONS: string[] = [
   );
   CREATE INDEX claim_previous_contacts_contact ON claim_previous_contacts(contact_id);
   `,
+  `
+  -- The retailer the claim is for and what was damaged, from the board's
+  -- optional Client and Damage type columns.
+  ALTER TABLE claims ADD COLUMN client_name TEXT;
+  ALTER TABLE claims ADD COLUMN damage_type TEXT;
+  -- No-response reminder (services/no-response.ts): when the status last became
+  -- "more info needed", the claimant's last message or upload, the reminder, and
+  -- when the claim was closed because no reply came.
+  ALTER TABLE claims ADD COLUMN awaiting_since TEXT;
+  ALTER TABLE claims ADD COLUMN last_claimant_activity_at TEXT;
+  ALTER TABLE claims ADD COLUMN no_response_reminded_at TEXT;
+  ALTER TABLE claims ADD COLUMN closed_for_no_response_at TEXT;
+  -- When the claimant accepted the terms on the claim page.
+  ALTER TABLE claims ADD COLUMN terms_accepted_at TEXT;
+  `,
 ];
 
 export function openDb(dataDir: string): Db {

@@ -1,7 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { statusKeyForLabel } from '../../board-config.js';
 import type { Claim, ClaimFile, ClaimMessage, StatusKey } from '../../domain/types.js';
-import { DEVICE_ID_RE, maskEmail } from '../../services/auth.js';
+import { DEVICE_ID_RE, maskEmail, maskPhone } from '../../services/auth.js';
 import { BUSINESS_TIME_ZONE } from '../../services/claim-fields.js';
 import type { AppContext, LoginCodeResult } from '../../services/contracts.js';
 import { ClaimantInputError } from '../../services/errors.js';
@@ -127,6 +127,10 @@ interface ClaimViewOptions {
   uploadErrors?: Array<{ name: string | null; message: string }>;
 }
 
+// Shown in place of the claim until the claimant accepts (REQUIRE_TERMS_ACCEPTANCE).
+// The texts disclosure is the claim form's (A2P 10DLC call-to-action wording).
+const SMS_DISCLOSURE = 'Message frequency varies. Message and data rates may apply. Reply STOP to cancel or HELP for help.';
+
 type VerifyStage = 'start' | 'code' | 'locked';
 
 export async function registerPortalRoutes(app: FastifyInstance, ctx: AppContext): Promise<void> {
@@ -149,7 +153,7 @@ export async function registerPortalRoutes(app: FastifyInstance, ctx: AppContext
       html`<div class="portal-narrow">
 <h1>This link isn't valid anymore</h1>
 <p class="lead">The link may be old, incomplete or mistyped. For your security, we sometimes replace claim links, and older ones stop working.</p>
-<p>We can email you a fresh link to your claim. Use the email address you gave when you filed it.</p>
+<p>We can email you a fresh link to your claim. Enter your claim number, or the email address we've been writing to you at.</p>
 <p><a class="btn btn-primary" href="/find-my-claim">Email me my claim link</a></p>
 </div>`,
     );
@@ -186,6 +190,44 @@ ${link ? html`<p><a class="btn btn-primary" href="${link.href}">${link.label}</a
 
   const csrfField = (deviceId: string, claim: Claim): Html =>
     html`<input type="hidden" name="_csrf" value="${auth.csrfToken(deviceId, claim.itemId)}">`;
+
+  // The claimant has yet to accept the terms: nothing else on the claim page until they do.
+  const needsTerms = (claim: Claim): boolean => config.REQUIRE_TERMS_ACCEPTANCE && !claim.termsAcceptedAt;
+
+  const termsFirst = (reply: FastifyReply, token: string): FastifyReply =>
+    sendHtml(
+      reply,
+      403,
+      'Please accept the terms first',
+      notice('Please accept the terms first', 'Open your claim page and accept the terms, then try again.', { href: `/c/${token}`, label: 'Open your claim' }),
+    );
+
+  function termsView(claim: Claim, token: string, deviceId: string, o: { notice?: string; error?: string; sms?: boolean } = {}): Html {
+    const phone = claim.phone ? maskPhone(claim.phone) : '';
+    const sms = o.sms ?? claim.smsOptIn;
+    const terms = html`<a href="/terms" target="_blank" rel="noopener">Terms and Conditions</a>`;
+    const privacy = html`<a href="/privacy" target="_blank" rel="noopener">Privacy Policy</a>`;
+    return html`<div class="portal-narrow">
+<h1>Before you open your claim</h1>
+${o.notice ? html`<div class="alert alert-success" role="status">${o.notice}</div>` : ''}
+${o.error ? html`<div class="alert alert-error" role="alert" id="terms-error">${o.error}</div>` : ''}
+<div class="card stack">
+<p>Your claim page is where you can follow claim <strong>${claim.claimNumber}</strong>, message our claims team, and add photos, receipts or repair estimates.</p>
+<p>Before you start, please read our ${terms} and ${privacy}.</p>
+<form method="post" action="/c/${token}/terms" class="terms-form">
+${csrfField(deviceId, claim)}
+<label class="check" for="agree"><input type="checkbox" id="agree" name="agree" value="1" required${o.error ? raw(' aria-invalid="true" aria-describedby="terms-error"') : ''}><span>I agree to the ${terms} and the ${privacy}, and to receive emails about my claim.</span></label>
+${
+  phone
+    ? html`<label class="check" for="sms"><input type="checkbox" id="sms" name="sms" value="1" aria-describedby="sms-hint"${sms ? raw(' checked') : ''}><span>Text me updates about my claim at <strong>${phone}</strong></span></label>
+<p class="hint check-hint" id="sms-hint">Optional. ${SMS_DISCLOSURE} See our <a href="/terms#sms-terms" target="_blank" rel="noopener">SMS terms</a>.</p>`
+    : ''
+}
+<button type="submit" class="btn btn-primary btn-block" data-busy-label="Saving…">Continue to my claim</button>
+</form>
+</div>
+</div>`;
+  }
 
   function verifyView(claim: Claim, token: string, deviceId: string, stage: VerifyStage, alert?: { kind: 'error' | 'info'; text: string }): Html {
     const base = `/c/${token}`;
@@ -351,6 +393,8 @@ ${signUrl ? html`<p><a class="btn btn-primary" href="${signUrl}" target="_blank"
     // text asks for the details again. The "Payment details received" panel
     // already says what happens next, so the box stays out of the way.
     if (claim.paymentDetailsReceivedAt && paymentPending(claim)) return '';
+    // Closed by the integration because the claimant never sent what was asked for.
+    if (claim.statusKey === 'closed' && claim.closedForNoResponseAt) return services.templates.get('closed_no_response').portalText.trim();
     return services.templates.get(claim.statusKey ?? 'received').portalText.trim();
   }
 
@@ -402,8 +446,12 @@ ${signUrl ? html`<p><a class="btn btn-primary" href="${signUrl}" target="_blank"
     const portalText = nextStepsText(claim);
     const messages = repo.listMessages(claim.itemId);
     const files = repo.listFiles(claim.itemId);
-    const photos = files.filter(isInlineImage);
-    const documents = files.filter((f) => !isInlineImage(f));
+    // Repair estimates (the team's and the claimant's) are listed on their own.
+    const estimatesColumn = ctx.board.columns.estimates;
+    const estimates = estimatesColumn ? files.filter((f) => f.columnId === estimatesColumn) : [];
+    const others = files.filter((f) => !estimates.includes(f));
+    const photos = others.filter(isInlineImage);
+    const documents = others.filter((f) => !isInlineImage(f));
     const fileUrl = (f: ClaimFile) => `${base}/files/${f.id}`;
     const from = (f: ClaimFile) => (f.source === 'team' ? 'From the claims team' : 'Added by you');
     const badgeClass = claim.statusKey === 'denied' ? 'badge badge-denied' : claim.statusKey === 'closed' || claim.statusKey === 'payment_sent' ? 'badge badge-done' : 'badge';
@@ -416,6 +464,7 @@ ${signUrl ? html`<p><a class="btn btn-primary" href="${signUrl}" target="_blank"
   <p class="claim-kicker">Your claim</p>
   <h1>${claim.claimNumber}</h1>
   <p class="claim-status"><span class="${badgeClass}">${statusText(claim)}</span>${received ? html` <span class="muted small">Filed ${received}</span>` : ''}</p>
+  ${ctx.board.columns.damageType && claim.damageType ? html`<p class="claim-detail small muted">Damage type: ${claim.damageType}</p>` : ''}
 </header>
 ${o.notice ? html`<div class="alert alert-success" role="status">${o.notice}</div>` : ''}
 ${tracker(claim, messages)}
@@ -465,7 +514,16 @@ ${
       )}</ul>`
     : ''
 }
-${!photos.length && !documents.length ? html`<p class="muted">No photos or documents yet.</p>` : ''}
+${
+  estimates.length
+    ? html`<h3>Estimates</h3>
+<ul class="doc-list">${estimates.map(
+        (f) =>
+          html`<li><a href="${fileUrl(f)}"${isInlineImage(f) ? raw(' target="_blank" rel="noopener"') : raw(' download')}>${f.name}</a> <span class="muted small">${formatSize(f.sizeBytes)} · ${from(f)}</span></li>`,
+      )}</ul>`
+    : ''
+}
+${!photos.length && !documents.length && !estimates.length ? html`<p class="muted">No photos or documents yet.</p>` : ''}
 <form method="post" action="${base}/files#files" enctype="multipart/form-data" class="upload-form" data-claim-url="${base}" data-max-bytes="${config.MAX_UPLOAD_BYTES}" data-max-files="${MAX_FILES_PER_UPLOAD}" data-max-total="${MAX_UPLOAD_REQUEST_BYTES}">
 ${csrf}
 ${
@@ -473,6 +531,15 @@ ${
     ? html`<div class="alert alert-error" role="alert" id="upload-error"><p>Some files weren't added:</p><ul>${o.uploadErrors.map(
         (e) => html`<li>${e.name ? html`<strong>${e.name}</strong>: ` : ''}${e.message}</li>`,
       )}</ul></div>`
+    : ''
+}
+${
+  estimatesColumn
+    ? html`<fieldset class="choice">
+<legend>What are you adding?</legend>
+<label class="check" for="kind-files"><input type="radio" id="kind-files" name="kind" value="files" checked><span>Photos or documents</span></label>
+<label class="check" for="kind-estimate"><input type="radio" id="kind-estimate" name="kind" value="estimate"><span>Repair estimate</span></label>
+</fieldset>`
     : ''
 }
 <label class="field" for="upload"><span>Add photos or documents</span>
@@ -528,6 +595,7 @@ ${
   function flash(query: unknown): string | undefined {
     const q = (query ?? {}) as Record<string, unknown>;
     if (q.verified === '1') return "Thanks, this device is verified. You won't need a code here next time.";
+    if (q.welcome === '1') return "Thank you. You're all set: this is your claim page.";
     if (q.sent === '1') return "Your message has been sent. We'll reply here and let you know by email.";
     const n = typeof q.uploaded === 'string' && /^\d{1,2}$/.test(q.uploaded) ? Number(q.uploaded) : 0;
     if (n > 0 && n <= MAX_FILES_PER_UPLOAD) return `Thank you, ${n === 1 ? '1 file was' : `${n} files were`} added to your claim.`;
@@ -578,6 +646,7 @@ ${
         let deviceId = readDevice(req);
         if (deviceId && auth.isDeviceTrusted(claim, deviceId)) {
           setDevice(reply, deviceId); // keeps an active device's cookie from expiring
+          if (needsTerms(claim)) return sendHtml(reply, 200, 'Before you continue', termsView(claim, token, deviceId, { notice: flash(req.query) }));
           return sendHtml(reply, 200, `Claim ${claim.claimNumber}`, claimView(claim, token, deviceId, { notice: flash(req.query) }));
         }
         if (!deviceId) {
@@ -651,11 +720,29 @@ ${
         return sendHtml(reply, 400, 'Enter your code', verifyView(claim, token, deviceId, 'code', { kind: 'error', text }));
       });
 
+      portal.post<TokenParams>('/c/:token/terms', { config: { rateLimit: { max: 30, timeWindow: '15 minutes' } } }, async (req, reply) => {
+        const r = resolvePost(req, reply);
+        if (!r) return reply;
+        const { claim, token, deviceId } = r;
+        if (!auth.isDeviceTrusted(claim, deviceId)) return needsVerification(reply, token);
+        if (!auth.checkCsrf(deviceId, claim.itemId, field(req.body, '_csrf'))) return formExpired(reply, token);
+        if (claim.termsAcceptedAt) return redirect(reply, `/c/${token}`);
+        // Their texts choice is only asked for when the claim has a phone.
+        const sms = field(req.body, 'sms') === '1';
+        if (field(req.body, 'agree') !== '1') {
+          const error = 'Please tick the box to agree to the Terms and Conditions and the Privacy Policy before you continue.';
+          return sendHtml(reply, 400, 'Before you continue', termsView(claim, token, deviceId, { error, sms }));
+        }
+        services.terms.accept(claim, { smsOptIn: claim.phone ? sms : null });
+        return redirect(reply, `/c/${token}?welcome=1`);
+      });
+
       portal.post<TokenParams>('/c/:token/messages', { config: { rateLimit: { max: 30, timeWindow: '15 minutes' } } }, async (req, reply) => {
         const r = resolvePost(req, reply);
         if (!r) return reply;
         const { claim, token, deviceId } = r;
         if (!auth.isDeviceTrusted(claim, deviceId)) return needsVerification(reply, token);
+        if (needsTerms(claim)) return termsFirst(reply, token);
         if (!auth.checkCsrf(deviceId, claim.itemId, field(req.body, '_csrf'))) return formExpired(reply, token);
         const text = field(req.body, 'message') ?? '';
         try {
@@ -684,6 +771,7 @@ ${
         if (!r) return reply;
         const { claim, token, deviceId } = r;
         if (!auth.isDeviceTrusted(claim, deviceId)) return needsVerification(reply, token);
+        if (needsTerms(claim)) return termsFirst(reply, token);
         if (!req.isMultipart()) return formExpired(reply, token);
 
         const maxMb = Math.floor(config.MAX_UPLOAD_BYTES / (1024 * 1024));
@@ -692,6 +780,8 @@ ${
         const wantsJson = /\bapplication\/json\b/.test(String(req.headers.accept ?? ''));
         const errors: Array<{ name: string | null; message: string }> = [];
         let csrfOk = false;
+        // "What are you adding?": sent ahead of the files (the form's order, and portal.js's).
+        let estimate = false;
         let added = 0;
         let chosen = 0;
         let total = 0;
@@ -702,6 +792,7 @@ ${
                 csrfOk = auth.checkCsrf(deviceId, claim.itemId, typeof part.value === 'string' ? part.value : undefined);
                 if (!csrfOk) break;
               }
+              if (part.fieldname === 'kind') estimate = part.value === 'estimate';
               continue;
             }
             // Our form puts the CSRF field first, so no file is read before it is checked.
@@ -726,7 +817,7 @@ ${
               continue;
             }
             try {
-              await services.files.addClaimantUpload(claim, { name: part.filename, mimeType: part.mimetype, data });
+              await services.files.addClaimantUpload(claim, { name: part.filename, mimeType: part.mimetype, data }, { estimate });
               added++;
               total += data.length;
             } catch (err) {
@@ -767,6 +858,7 @@ ${
         if (!auth.isDeviceTrusted(claim, readDevice(req))) {
           return reply.code(403).type('text/plain; charset=utf-8').send('Please open your claim link to verify this device.');
         }
+        if (needsTerms(claim)) return reply.code(403).type('text/plain; charset=utf-8').send('Please open your claim link and accept the terms first.');
         const file = /^\d{1,15}$/.test(fileId) ? repo.getFile(Number(fileId)) : null;
         if (!file || file.itemId !== claim.itemId) return reply.code(404).type('text/plain; charset=utf-8').send('Not found');
         let data: Buffer;

@@ -52,6 +52,23 @@ const EnvSchema = z.object({
 
   // Max bytes per claimant upload.
   MAX_UPLOAD_BYTES: z.coerce.number().int().default(25 * 1024 * 1024),
+
+  // Claims the team opens on the board (columns.source configured, and the item
+  // didn't come from the claim form) get an invitation email this many minutes
+  // after the item is created, so the team can finish filling it in first
+  // (the retailer's claim number, the client, No contact).
+  INVITE_DELAY_MINUTES: z.coerce.number().min(0).default(10),
+  // A claim left on "More info needed" with no reply gets a reminder after this
+  // many days, and is closed this many days after the reminder. 0 turns the
+  // reminder (and the closing) off. Decimals are allowed, for trying it out.
+  NO_RESPONSE_REMINDER_DAYS: z.coerce.number().min(0).default(7),
+  NO_RESPONSE_CLOSE_DAYS: z.coerce.number().positive().default(7),
+  // The claimant accepts the terms (and chooses texts) the first time they open
+  // the claim page, before anything else on it.
+  REQUIRE_TERMS_ACCEPTANCE: z
+    .enum(['true', 'false'])
+    .default('true')
+    .transform((v) => v === 'true'),
   LOG_LEVEL: z.string().default('info'),
   // Background work: the job queue, the settlement re-check and retention. Set
   // to false only to try a restored backup on a scratch server (docs/SETUP.md
@@ -100,6 +117,12 @@ export function testConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     ADMIN_USER: 'admin',
     ADMIN_PASSWORD_HASH: 'scrypt$unset$unset',
     MAX_UPLOAD_BYTES: 25 * 1024 * 1024,
+    INVITE_DELAY_MINUTES: 10,
+    NO_RESPONSE_REMINDER_DAYS: 7,
+    NO_RESPONSE_CLOSE_DAYS: 7,
+    // Off here (on in production), so tests that aren't about the terms page go
+    // straight to the claim page; the terms tests turn it on.
+    REQUIRE_TERMS_ACCEPTANCE: false,
     LOG_LEVEL: 'silent',
     WORKER_ENABLED: true,
     ...overrides,

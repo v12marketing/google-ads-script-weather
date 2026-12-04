@@ -25,6 +25,33 @@ const BoardConfigSchema = z.object({
     signedSettlement: z.string(),
     // Text column holding the private claim link, so the team can resend it.
     portalLink: z.string().optional(),
+
+    // Every column below is optional; when one isn't configured the service
+    // behaves as it did without it.
+
+    // The retailer the claim is for (status, dropdown or text column; its text is
+    // read). Cached as the claim's clientName, {{clientName}} in templates.
+    client: z.string().optional(),
+    // What was damaged (status, dropdown or text; its text is read). Shown on the
+    // claim page.
+    damageType: z.string().optional(),
+    // File column for repair estimates. Claimant-visible: the team's estimates
+    // and the ones the claimant adds on the claim page both appear there.
+    estimates: z.string().optional(),
+    // People column: who is told when the claimant writes in or uploads, instead
+    // of notifyUserIds (which is still used when it is empty).
+    adjuster: z.string().optional(),
+    // Status column set to replyFlagLabel when the claimant writes in or uploads.
+    // The team clears it.
+    replyFlag: z.string().optional(),
+    // Text column saying where the claim came from. With it, only items whose
+    // Source is claimForm.sourceValue get the claim form's confirmation; every
+    // other new item was opened by the team and gets the invitation email.
+    source: z.string().optional(),
+    // Checkbox: while ticked, the invitation is held back.
+    noContact: z.string().optional(),
+    // Date column the integration fills in when the claimant accepts the terms.
+    termsAccepted: z.string().optional(),
   }),
   // File columns whose contents appear on the claim page. Any file column not
   // listed here (or in intakePhotos/claimantUploads/signedSettlement) is internal.
@@ -34,9 +61,14 @@ const BoardConfigSchema = z.object({
   statuses: z.record(z.string(), z.enum(STATUS_KEYS)),
   // Label the integration sets when the settlement is signed.
   settlementSignedLabel: z.string().default('Settlement signed'),
+  // Label the integration sets on columns.replyFlag when the claimant writes in.
+  replyFlagLabel: z.string().default('New reply'),
   // Monday WorkForm for new claims, embedded on /start-a-claim.
   claimForm: z.object({
     embedUrl: z.url(),
+    // What the form puts in columns.source, so its items are told apart from the
+    // ones the team opens. Compared case-insensitively.
+    sourceValue: z.string().default('Claim form'),
   }),
   // Monday WorkForm on the private finance board, pre-filled with the claim number.
   paymentForm: z.object({
@@ -73,6 +105,8 @@ const BoardConfigSchema = z.object({
 });
 
 export type BoardConfig = z.infer<typeof BoardConfigSchema>;
+// As written in board.json, before defaults are filled in.
+export type BoardConfigInput = z.input<typeof BoardConfigSchema>;
 
 export function parseBoardConfig(raw: unknown): BoardConfig {
   return BoardConfigSchema.parse(raw);
@@ -93,6 +127,11 @@ export function loadBoardConfig(path: string): BoardConfig {
   return parsed.data;
 }
 
+// The first board label that maps to the status key, or null.
+export function labelForStatus(cfg: BoardConfig, key: StatusKey): string | null {
+  return Object.entries(cfg.statuses).find(([, k]) => k === key)?.[0] ?? null;
+}
+
 // Status label -> key, case- and whitespace-insensitive.
 export function statusKeyForLabel(cfg: BoardConfig, label: string | null | undefined): StatusKey | null {
   if (!label) return null;
@@ -111,6 +150,9 @@ export function visibleFileColumns(cfg: BoardConfig): Array<{ columnId: string; 
   cols.push({ columnId: cfg.columns.signedSettlement, source: 'team' });
   if (cfg.columns.intakePhotos) cols.push({ columnId: cfg.columns.intakePhotos, source: 'claimant' });
   cols.push({ columnId: cfg.columns.claimantUploads, source: 'claimant' });
+  // Estimates the team adds. The claimant's own are linked to their upload (files.ts)
+  // and keep their 'claimant' source.
+  if (cfg.columns.estimates) cols.push({ columnId: cfg.columns.estimates, source: 'team' });
   const seen = new Set<string>();
   return cols.filter((c) => (seen.has(c.columnId) ? false : (seen.add(c.columnId), true)));
 }

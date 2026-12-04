@@ -7,6 +7,7 @@ import type { PublicPage } from '../pages/common.js';
 import { badRequestPage, notFoundPage, serverErrorPage, tooManyRequestsPage } from '../pages/errors.js';
 import { faqPage } from '../pages/faq.js';
 import { findClaimFormPage, findClaimSentPage } from '../pages/find-claim.js';
+import { validClaimNumber } from '../../domain/claim-number.js';
 import { homePage } from '../pages/home.js';
 import { howItWorksPage } from '../pages/how-it-works.js';
 import { privacyPage } from '../pages/privacy.js';
@@ -114,12 +115,14 @@ export async function registerPublicRoutes(app: FastifyInstance, ctx: AppContext
   const startPage = startClaimPage(formUrl ? ctx.board.claimForm.embedUrl : null);
   app.get('/start-a-claim', async (_req, reply) => sendPage(reply, startPage, '/start-a-claim', { frameSrc }));
 
-  // Find my claim: POST-redirect-GET, and the same answer whether or not the
-  // address has claims, so the page can't be used to test addresses.
+  // Manage your claim: by claim number (the main way in) or by email address,
+  // POST-redirect-GET. The same answer whether or not we have the claim or the
+  // address, so the page can't be used to test either.
   const findForm = findClaimFormPage();
-  const findSent = findClaimSentPage();
+  const sentByEmail = findClaimSentPage('email');
+  const sentByNumber = findClaimSentPage('number');
   app.get<{ Querystring: { sent?: unknown } }>('/find-my-claim', async (req, reply) =>
-    sendPage(reply, req.query.sent === '1' ? findSent : findForm, '/find-my-claim'),
+    sendPage(reply, req.query.sent === '1' ? sentByEmail : req.query.sent === 'number' ? sentByNumber : findForm, '/find-my-claim'),
   );
 
   app.post<{ Body: Record<string, unknown> | undefined }>(
@@ -127,14 +130,37 @@ export async function registerPublicRoutes(app: FastifyInstance, ctx: AppContext
     { config: { rateLimit: FIND_CLAIM_LIMIT } },
     async (req, reply) => {
       const body = req.body && typeof req.body === 'object' ? req.body : {};
+      // Only bots fill the hidden field. They get the same answer, and no email.
+      const human = !body.website;
+      const typed = (v: unknown, max: number) => (typeof v === 'string' ? v.slice(0, max) : '');
+
+      // The email form has no claim number field; the claim number form has no email field.
+      if (body.email === undefined) {
+        const claimNumber = validClaimNumber(typed(body.claimNumber, 60));
+        if (!claimNumber) {
+          const p = findClaimFormPage({
+            claimNumber: typed(body.claimNumber, 60),
+            errorField: 'claimNumber',
+            error: 'Enter your claim number as it appears in our emails, like HDC-000123.',
+          });
+          return sendPage(reply, p, '/find-my-claim', { status: 400 });
+        }
+        if (human) {
+          try {
+            await ctx.services.auth.sendClaimLinkForNumber(claimNumber);
+          } catch (err) {
+            ctx.log.error({ err: errSummary(err) }, 'public: sending the claim link failed');
+          }
+        }
+        return reply.redirect('/find-my-claim?sent=number', 303);
+      }
+
       const email = parseEmail(body.email);
       if (!email) {
-        const typed = typeof body.email === 'string' ? body.email.slice(0, 254) : '';
-        const p = findClaimFormPage({ email: typed, error: 'Enter a valid email address, like name@example.com.' });
+        const p = findClaimFormPage({ email: typed(body.email, 254), errorField: 'email', error: 'Enter a valid email address, like name@example.com.' });
         return sendPage(reply, p, '/find-my-claim', { status: 400 });
       }
-      // Only bots fill the hidden field. They get the same answer, and no email.
-      if (!body.website) {
+      if (human) {
         try {
           await ctx.services.auth.sendClaimLinks(email);
         } catch (err) {

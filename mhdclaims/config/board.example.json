@@ -13,7 +13,15 @@
     "intakePhotos": "file_intake_photos",
     "claimantUploads": "file_claimant_uploads",
     "signedSettlement": "file_signed_settlement",
-    "portalLink": "text_portal_link"
+    "portalLink": "text_portal_link",
+    "client": "status_client",
+    "damageType": "dropdown_damage_type",
+    "estimates": "file_estimates",
+    "adjuster": "person_adjuster",
+    "replyFlag": "status_reply_flag",
+    "source": "text_source",
+    "noContact": "checkbox_no_contact",
+    "termsAccepted": "date_terms_accepted"
   },
   "sharedFileColumns": ["file_shared_documents", "file_shared_photos"],
   "statuses": {
@@ -28,8 +36,10 @@
     "Denied": "denied"
   },
   "settlementSignedLabel": "Settlement signed",
+  "replyFlagLabel": "New reply",
   "claimForm": {
-    "embedUrl": "https://forms.monday.com/forms/embed/claimform?r=use1"
+    "embedUrl": "https://forms.monday.com/forms/embed/claimform?r=use1",
+    "sourceValue": "Claim form"
   },
   "paymentForm": {
     "url": "https://forms.monday.com/forms/paymentform?r=use1",

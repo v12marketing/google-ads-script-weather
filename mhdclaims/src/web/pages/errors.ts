@@ -7,7 +7,7 @@ const errorBody = (code: number, heading: string, body: Html): Html => html`<div
 ${body}
 <div class="actions">
   <a class="btn btn-primary" href="/">Go to the home page</a>
-  <a class="btn btn-secondary" href="/find-my-claim">Find my claim</a>
+  <a class="btn btn-secondary" href="/find-my-claim">Manage your claim</a>
 </div>
 </div>`;
 
@@ -21,7 +21,7 @@ export function notFoundPage(): PublicPage {
       "We can't find that page",
       html`<p class="lead">The address may be mistyped, or the page may have moved.</p>
 <p>If you followed a link to your claim from one of our emails, it may have been replaced by a newer one. Use
-  <a href="/find-my-claim">Find my claim</a> and we'll email you a fresh link.</p>`,
+  <a href="/find-my-claim">Manage your claim</a> and we'll email you a fresh link.</p>`,
     ),
   };
 }

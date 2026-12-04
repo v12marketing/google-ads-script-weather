@@ -8,6 +8,7 @@ import { columnText, errMessage, formatUsd, formatUtc, onceFor, parseAmount } fr
 import type { CoreContext, Services, SettlementService } from './contracts.js';
 import { RetryLaterError } from './jobs.js';
 import { ContactConflictError } from './notifier.js';
+import { notifyTeam } from './team-alerts.js';
 
 // 'missing': the stored document isn't in HighLevel's document list (not yet, or
 // no longer: declined and deleted documents drop out of it).
@@ -487,11 +488,8 @@ ${amountChanged ? html`<p><strong>Check the amount:</strong> the document was si
         once,
       ),
     );
-    for (const userId of board.notifyUserIds) {
-      await onceFor(ctx, `settlement-declined:${itemId}:${docKey}:notify:${userId}`, (once) =>
-        monday.notifyUser(userId, itemId, `Claim ${claim.claimNumber}: the claimant declined the settlement.`, once),
-      );
-    }
+    // The claim's adjuster (columns.adjuster), else notifyUserIds.
+    await notifyTeam(ctx, claim, `settlement-declined:${itemId}:${docKey}`, `Claim ${claim.claimNumber}: the claimant declined the settlement.`);
     // No longer open, so the poller stops checking it and a new document can go
     // out (to this or another of their claims).
     repo.updateClaim(itemId, {

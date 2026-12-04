@@ -21,8 +21,13 @@ import type { CoreContext, Services, TemplateService } from './contracts.js';
 export const ALL_TEMPLATE_KEYS: readonly TemplateKey[] = [...STATUS_KEYS, ...EVENT_TEMPLATE_KEYS];
 
 // Never sent by SMS: the login code proves the claimant reads the claim's email,
-// and claim links answer a request made for an email address.
-export const EMAIL_ONLY_TEMPLATE_KEYS: ReadonlySet<TemplateKey> = new Set<TemplateKey>(['login_code', 'claim_links']);
+// claim links answer a request made for an email address, and the invitation
+// goes to people whose claim the team opened, who haven't agreed to texts.
+export const EMAIL_ONLY_TEMPLATE_KEYS: ReadonlySet<TemplateKey> = new Set<TemplateKey>(['login_code', 'claim_links', 'invitation']);
+
+// Event templates that also have claim page text: shown instead of the status's
+// own while it applies (services/no-response.ts, routes/portal.ts).
+export const PORTAL_TEXT_EVENT_KEYS: ReadonlySet<TemplateKey> = new Set<TemplateKey>(['closed_no_response']);
 
 // Emails without the claim-page link or button. The sign-in code is asked for on
 // the claim page and only works in that browser: a link in the email would open
@@ -42,6 +47,8 @@ export const TEMPLATE_VAR_NAMES: ReadonlyArray<keyof TemplateVars> = [
   'message',
   'code',
   'claimList',
+  'clientName',
+  'closeDate',
 ];
 
 const PRIVATE_NOTE = "This link is private to you, so please don't forward this email.";
@@ -192,7 +199,8 @@ const EVENT_DEFAULTS: Record<EventTemplateKey, Omit<MessageTemplate, 'key'>> = {
   claim_links: {
     emailSubject: 'Your claim links from Home Delivery Claims',
     emailBody: email(
-      'You asked us to help you find your claim. Here are the claims we have for this email address:',
+      // Sent for an email address (every claim on it) or a claim number (that one).
+      'You asked us to help you find your claim. Here is the link to each claim we found for you:',
       '{{claimList}}',
       "These links are private to you, so please don't forward this email.",
       "If you didn't ask for this, you can safely ignore this email.",
@@ -205,6 +213,40 @@ const EVENT_DEFAULTS: Record<EventTemplateKey, Omit<MessageTemplate, 'key'>> = {
     emailBody: '',
     sms: 'Home Delivery Claims: Claim {{claimNumber}}: {{statusLabel}}. Details: {{portalUrl}}',
     portalText: '',
+  },
+  invitation: {
+    emailSubject: 'Your delivery damage claim {{claimNumber}}',
+    emailBody: email(
+      "We're Home Delivery Claims, and we're handling the damage claim for your recent delivery.",
+      'Claim number: {{claimNumber}}',
+      claimLink(
+        'To get started, please add photos of the damage, and any receipts or repair estimates, on your private claim page. You can also send us a message there, or simply reply to this email:',
+      ),
+    ),
+    // Email only: these claimants haven't agreed to texts.
+    sms: '',
+    portalText: '',
+  },
+  no_response_reminder: {
+    emailSubject: 'Claim {{claimNumber}}: we still need your reply',
+    emailBody: email(
+      "We're still waiting for the information we asked for on your claim {{claimNumber}}, and we'd like to keep your claim moving.",
+      "Please reply to this email, or add the information on your claim page, by {{closeDate}}. If we don't hear from you by then, we'll close your claim.",
+      claimLink('Open your claim page:'),
+    ),
+    sms: 'Home Delivery Claims: We still need your reply for claim {{claimNumber}}. Please reply or add the information on your claim page by {{closeDate}}, or the claim will be closed: {{portalUrl}}',
+    portalText: '',
+  },
+  closed_no_response: {
+    emailSubject: 'Claim {{claimNumber}} has been closed',
+    emailBody: email(
+      "We've closed your claim {{claimNumber}} because we didn't receive the information we asked for.",
+      "If you'd still like us to review it, just reply to this email and we'll take another look.",
+      claimLink('You can still look back at your messages and documents on your claim page:'),
+    ),
+    sms: "Home Delivery Claims: We've closed claim {{claimNumber}} because we didn't receive the information we asked for. Reply if you'd still like us to review it. Details: {{portalUrl}}",
+    portalText:
+      "We closed this claim because we didn't receive the information we asked for. If you'd still like us to review it, send us a message below or reply to our email, and we'll take another look.",
   },
 };
 
@@ -267,7 +309,7 @@ export function createTemplateService(ctx: CoreContext, services: Services): Tem
         emailSubject: normalize(t.emailSubject).replace(/\s+/g, ' ').trim(),
         emailBody: normalize(t.emailBody).trim(),
         sms: EMAIL_ONLY_TEMPLATE_KEYS.has(key) ? '' : normalize(t.sms).trim(),
-        portalText: isStatusKey(key) ? normalize(t.portalText).trim() : '',
+        portalText: isStatusKey(key) || PORTAL_TEXT_EVENT_KEYS.has(key) ? normalize(t.portalText).trim() : '',
       };
       for (const [field, max] of Object.entries(LIMITS) as Array<[keyof typeof LIMITS, number]>) {
         if (clean[field].length > max) throw new Error(`Template ${key}: ${field} is longer than ${max} characters`);
@@ -297,6 +339,8 @@ export function createTemplateService(ctx: CoreContext, services: Services): Tem
         message: '',
         code: '',
         claimList: '',
+        clientName: claim.clientName?.trim() ?? '',
+        closeDate: '',
       };
       for (const [k, v] of Object.entries(extra) as Array<[keyof TemplateVars, unknown]>) {
         if (v !== undefined && v !== null && TEMPLATE_VAR_NAMES.includes(k)) vars[k] = String(v);

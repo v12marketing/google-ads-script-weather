@@ -32,9 +32,15 @@ class AlreadyProcessed extends Error {}
 export async function registerWebhookRoutes(app: FastifyInstance, ctx: AppContext): Promise<void> {
   const { config, board, db, repo, jobs, log } = ctx;
   const fileColumns = new Set(visibleFileColumns(board).map((c) => c.columnId));
-  // A corrected email or phone must reach the cache (and the HighLevel contact)
-  // before the next message, not at the next status change.
-  const contactColumns = new Set([board.columns.email, board.columns.phone].filter((c): c is string => !!c));
+  // Columns whose change refreshes the claim straight away: a corrected email or
+  // phone must reach the cache (and the HighLevel contact) before the next
+  // message, a claim number the team types is adopted (or ours put back) before
+  // anything goes out with the old one, and unticking No contact sends an
+  // invitation it held back. Our own write-back of the claim number arrives
+  // here too, and then changes nothing.
+  const refreshColumns = new Set(
+    [board.columns.email, board.columns.phone, board.columns.claimNumber, board.columns.noContact].filter((c): c is string => !!c),
+  );
 
   // Encapsulated so the raw-body parser applies to these routes only.
   await app.register(async (hooks) => {
@@ -98,9 +104,9 @@ export async function registerWebhookRoutes(app: FastifyInstance, ctx: AppContex
             };
           }
           case 'column_changed':
-            // Claimant-visible file columns and the email/phone columns only.
-            // Internal file columns (and every other column) are never read.
-            if (!fileColumns.has(ev.columnId) && !contactColumns.has(ev.columnId)) return null;
+            // Claimant-visible file columns and the columns above only. Internal
+            // file columns (and every other column) are never read.
+            if (!fileColumns.has(ev.columnId) && !refreshColumns.has(ev.columnId)) return null;
             return {
               type: JOB.mondayColumnChanged,
               payload: { itemId: ev.itemId, columnId: ev.columnId },

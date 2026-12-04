@@ -20,15 +20,33 @@ export interface ClaimFields {
   claimNumber: string | null;
   dateReceived: string | null; // YYYY-MM-DD
   portalLink: string | null;
+  // Optional columns (null / false when not configured).
+  clientName: string | null;
+  damageType: string | null;
+  // Where the item came from (columns.source), and the No contact box.
+  source: string | null;
+  noContact: boolean;
 }
 
 // The columns readClaimFields needs. Items are fetched with only these, so
 // internal columns (and file URLs) never leave Monday.
 export function claimColumnIds(board: BoardConfig): string[] {
   const c = board.columns;
-  return [c.claimNumber, c.status, c.email, c.phone, c.smsOptIn, c.amountClaimed, c.settlementAmount, c.dateReceived, c.portalLink].filter(
-    (id): id is string => !!id,
-  );
+  return [
+    c.claimNumber,
+    c.status,
+    c.email,
+    c.phone,
+    c.smsOptIn,
+    c.amountClaimed,
+    c.settlementAmount,
+    c.dateReceived,
+    c.portalLink,
+    c.client,
+    c.damageType,
+    c.source,
+    c.noContact,
+  ].filter((id): id is string => !!id);
 }
 
 // The business's time zone: the dates claimants are told and the dates on the board.
@@ -78,6 +96,10 @@ export function readClaimFields(board: BoardConfig, item: MondayItem): ClaimFiel
     claimNumber: columnText(col(c.claimNumber)),
     dateReceived: parseDate(col(c.dateReceived)),
     portalLink: columnText(col(c.portalLink)),
+    clientName: columnText(col(c.client)),
+    damageType: columnText(col(c.damageType)),
+    source: columnText(col(c.source)),
+    noContact: parseCheckbox(col(c.noContact)),
   };
 }
 
@@ -157,6 +179,18 @@ export function parseAmount(cv: MondayColumnValue | undefined): number | null {
     if (Number.isFinite(n)) return n;
   }
   return null;
+}
+
+// People column value is {"personsAndTeams":[{"id":123,"kind":"person"},...]};
+// its text is names. The ids of the people (not teams) on it, in order.
+export function parsePeople(cv: MondayColumnValue | undefined): string[] {
+  const v = parseJson(cv?.value);
+  const list = isObj(v) && Array.isArray(v.personsAndTeams) ? v.personsAndTeams : [];
+  const ids = list
+    .filter((p): p is Record<string, unknown> => isObj(p) && p.kind === 'person')
+    .map((p) => (typeof p.id === 'number' && Number.isSafeInteger(p.id) ? String(p.id) : typeof p.id === 'string' ? p.id.trim() : ''))
+    .filter((id) => /^\d{1,20}$/.test(id));
+  return [...new Set(ids)];
 }
 
 // Date column value is {"date":"YYYY-MM-DD","time":...}; text is the date.

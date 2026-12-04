@@ -298,3 +298,76 @@ describe('auth.sendClaimLinks', () => {
     }
   });
 });
+
+describe('auth.sendClaimLinkForNumber', () => {
+  it("emails that claim's link to the claim's own address, with the claim links template", async () => {
+    const env = makeTestEnv();
+    const ours = makeClaim(env);
+    const retailer = makeClaim(env, { claimNumber: 'Bobs-778/2', email: 'sam@example.com', phone: '+16035550111' });
+    expect(retailer.claimNumber).toBe('BOBS-778/2');
+    makeClaim(env, { email: 'jane@example.com', phone: '+16035550122' }); // another claim on Jane's address
+    const { auth, tokens } = env.ctx.services;
+
+    await expect(auth.sendClaimLinkForNumber(` ${ours.claimNumber.toLowerCase()} `)).resolves.toBeUndefined();
+    await vi.waitFor(() => expect(env.highlevel.emails).toHaveLength(1));
+    let email = env.highlevel.emails[0]!;
+    expect(email.subject).toBe('Your claim links from Home Delivery Claims');
+    expect(email.text).toContain(`${ours.claimNumber} — ${tokens.portalUrl(ours)}`);
+    // Only the claim asked for, even though the address has another.
+    expect(email.text).not.toContain('HDC-000002');
+    expect(env.highlevel.contacts.get(email.contactId)!.email).toBe('jane@example.com');
+
+    await auth.sendClaimLinkForNumber('bobs-778/2');
+    await vi.waitFor(() => expect(env.highlevel.emails).toHaveLength(2));
+    email = env.highlevel.emails[1]!;
+    expect(email.text).toContain(`BOBS-778/2 — ${tokens.portalUrl(retailer)}`);
+    expect(env.highlevel.contacts.get(email.contactId)!.email).toBe('sam@example.com');
+    expect(env.highlevel.sms).toHaveLength(0);
+  });
+
+  it('sends nothing for an unknown number, an invalid one or a claim with no email, and resolves the same way', async () => {
+    const env = makeTestEnv();
+    makeClaim(env, { claimNumber: 'NOEMAIL-1', email: null });
+    const { auth } = env.ctx.services;
+    for (const n of ['HDC-999999', 'not valid!', '', 'NOEMAIL-1']) await expect(auth.sendClaimLinkForNumber(n)).resolves.toBeUndefined();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(env.highlevel.emails).toHaveLength(0);
+  });
+
+  it('does not wait for the email to go out', async () => {
+    const env = makeTestEnv();
+    const claim = makeClaim(env);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const original = env.highlevel.sendEmail.bind(env.highlevel);
+    vi.spyOn(env.highlevel, 'sendEmail').mockImplementation(async (input) => {
+      await gate;
+      return original(input);
+    });
+    await expect(env.ctx.services.auth.sendClaimLinkForNumber(claim.claimNumber)).resolves.toBeUndefined();
+    expect(env.highlevel.emails).toHaveLength(0);
+    release();
+    await vi.waitFor(() => expect(env.highlevel.emails).toHaveLength(1));
+  });
+
+  it('silently limits each claim number to 3 requests an hour, known or not, storing no number', async () => {
+    const env = makeTestEnv();
+    const claim = makeClaim(env);
+    const { auth } = env.ctx.services;
+    for (let i = 0; i < 5; i++) await auth.sendClaimLinkForNumber(claim.claimNumber);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(env.highlevel.emails).toHaveLength(3);
+    // Spelling doesn't get round it.
+    await auth.sendClaimLinkForNumber(claim.claimNumber.toLowerCase());
+    await new Promise((r) => setTimeout(r, 20));
+    expect(env.highlevel.emails).toHaveLength(3);
+
+    for (let i = 0; i < 4; i++) await auth.sendClaimLinkForNumber('HDC-999999');
+    const rows = env.ctx.db.prepare("SELECT * FROM auth_rate_events WHERE kind = 'claim_link_number'").all();
+    expect(rows).toHaveLength(6);
+    expect(JSON.stringify(rows)).not.toContain('HDC-');
+    // The email lookup keeps its own allowance.
+    await auth.sendClaimLinks('jane@example.com');
+    await vi.waitFor(() => expect(env.highlevel.emails).toHaveLength(4));
+  });
+});

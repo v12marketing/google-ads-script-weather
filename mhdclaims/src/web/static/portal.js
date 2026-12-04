@@ -187,6 +187,9 @@
       function send(f) {
         var data = new FormData();
         data.append('_csrf', csrf.value); // first: the server checks it before reading any file
+        // "What are you adding?" (only when the page offers it), ahead of the file like the form's own order.
+        var kind = form.querySelector('input[name="kind"]:checked');
+        if (kind) data.append('kind', kind.value);
         data.append('files', f, f.name);
         return fetch(url, { method: 'POST', body: data, credentials: 'same-origin', headers: { Accept: 'application/json' } }).then(
           function (res) {

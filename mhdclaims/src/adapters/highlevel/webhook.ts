@@ -1,5 +1,6 @@
 import { createPublicKey, verify, type KeyObject } from 'node:crypto';
 import type { HighLevelEvent } from './types.js';
+import { validClaimNumber } from '../../domain/claim-number.js';
 
 // Two sources reach POST /webhooks/highlevel/<secret>:
 //  (a) Marketplace app webhooks: `InboundMessage` events, signed with x-ghl-signature.
@@ -31,7 +32,6 @@ type HdcEvent = (typeof HDC_EVENTS)[number];
 // HighLevel ids are short alphanumeric strings; anything else is ignored rather
 // than ending up in an API path.
 const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
-const CLAIM_NUMBER_RE = /^[A-Za-z0-9-]{1,40}$/;
 const MAX_BODY_CHARS = 20_000;
 
 type Obj = Record<string, unknown>;
@@ -54,9 +54,9 @@ function id(v: unknown): string | null {
   return t && ID_RE.test(t) ? t : null;
 }
 
+// Ours (HDC-000123) or a retailer's, normalised as the claims table stores them.
 function claimNumber(v: unknown): string | null {
-  const t = text(v);
-  return t && CLAIM_NUMBER_RE.test(t) ? t.toUpperCase() : null;
+  return validClaimNumber(text(v));
 }
 
 // SMS vs Email; every other channel (calls, FB, IG, live chat, ...) is ignored.

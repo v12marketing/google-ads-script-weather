@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { HighLevelEvent } from '../adapters/highlevel/types.js';
 import type { MondayEvent } from '../adapters/monday/types.js';
+import { claimNumberIndex } from '../domain/claim-number.js';
 import type { Claim, ClaimMessage, MessageChannel } from '../domain/types.js';
 import { html, textToHtml } from '../web/html.js';
 import { idempotencyKeyFor, onceFor } from './claim-fields.js';
@@ -8,6 +9,7 @@ import { JOB, type CoreContext, type MessagingService, type Services } from './c
 import { stripEmailReply } from './email-reply.js';
 import { ClaimantInputError } from './errors.js';
 import { PermanentJobError } from './jobs.js';
+import { alertTeam } from './team-alerts.js';
 
 export { ClaimantInputError } from './errors.js';
 
@@ -52,10 +54,16 @@ const keywordOf = (body: string): string => body.trim().replace(/[.!?]+$/, '').t
 
 const isOpen = (c: Claim): boolean => c.statusKey !== 'closed' && c.statusKey !== 'denied';
 
-// Claim numbers as our emails and texts write them ("HDC-000123"), in order.
-const CLAIM_NUMBER_RE = /\bHDC-\d{6,}\b/gi;
-const claimNumbersIn = (text: string | null | undefined): string[] =>
-  [...(text ?? '').matchAll(CLAIM_NUMBER_RE)].map((m) => m[0].toUpperCase());
+// The claim whose number appears first in the text (ours, HDC-000123, or a
+// retailer's), or null.
+function firstNamedClaim(claims: Claim[], text: string | null | undefined): Claim | null {
+  let best: { claim: Claim; at: number } | null = null;
+  for (const claim of claims) {
+    const at = claimNumberIndex(text, claim.claimNumber);
+    if (at >= 0 && (!best || at < best.at)) best = { claim, at };
+  }
+  return best?.claim ?? null;
+}
 
 type InboundEvent = Extract<HighLevelEvent, { kind: 'inbound_message' }>;
 
@@ -71,10 +79,8 @@ export function routeInbound(
   if (!claims.length) return null;
   const texts = event.channel === 'email' ? [event.subject, stripEmailReply(event.body), event.body] : [event.body];
   for (const text of texts) {
-    for (const n of claimNumbersIn(text)) {
-      const named = claims.find((c) => c.claimNumber.toUpperCase() === n);
-      if (named) return { claim: named, otherOpen: [] };
-    }
+    const named = firstNamedClaim(claims, text);
+    if (named) return { claim: named, otherOpen: [] };
   }
   const open = claims.filter(isOpen);
   if (!open.length) return { claim: claims[0]!, otherOpen: [] };
@@ -93,18 +99,11 @@ export function claimantUpdateHtml(m: Pick<ClaimMessage, 'channel' | 'body'>): s
   return `<p><strong>From claimant (${CHANNEL_LABEL[m.channel]}):</strong></p>\n${textToHtml(m.body).value}`;
 }
 
-// In-app notification to each configured team member, once per user per key, so
-// a retried job only notifies the ones that failed.
-export async function notifyTeam(ctx: CoreContext, claim: Claim, keyBase: string, text: string): Promise<void> {
-  for (const userId of ctx.board.notifyUserIds) {
-    await onceFor(ctx, `${keyBase}:notify:${userId}`, (once) => ctx.monday.notifyUser(userId, claim.itemId, text, once));
-  }
-}
-
 export function createMessagingService(ctx: CoreContext, services: Services): MessagingService {
   const { board, config, db, repo, jobs, monday, log } = ctx;
 
-  // Stores a claimant message and queues its Monday post in one transaction.
+  // Stores a claimant message and queues its Monday post in one transaction,
+  // and counts it as the claimant's latest activity (services/no-response.ts).
   // Null when the HighLevel message id was already recorded.
   function recordFromClaimant(
     claim: Claim,
@@ -118,6 +117,7 @@ export function createMessagingService(ctx: CoreContext, services: Services): Me
       if (m && marks.unrouted) repo.markEventProcessed(unroutedKey(m.id));
       if (m && marks.previousContact) repo.markEventProcessed(previousContactKey(m.id));
       if (m) jobs.enqueue(JOB.portalMessageToMonday, { messageId: m.id }, { dedupeKey: `claimant-msg:${m.id}` });
+      if (m) repo.updateClaim(claim.itemId, { lastClaimantActivityAt: m.createdAt });
       return m;
     })();
   }
@@ -237,7 +237,7 @@ export function createMessagingService(ctx: CoreContext, services: Services): Me
       repo.setMessageMondayUpdateId(m.id, updateId);
       log.info({ itemId: m.itemId, messageId, updateId }, 'messaging: claimant message posted to Monday');
     }
-    await notifyTeam(ctx, claim, `claimant-msg:${m.id}`, `${claim.claimNumber}: new message from the claimant`);
+    await alertTeam(ctx, claim, `claimant-msg:${m.id}`, `${claim.claimNumber}: new message from the claimant`);
   }
 
   // One reply per claim asked about (each open claim of the contact), each sent

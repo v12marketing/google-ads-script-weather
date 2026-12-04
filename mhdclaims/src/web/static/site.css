@@ -275,7 +275,7 @@ input[aria-invalid="true"] { border-color: var(--error); border-width: 2px; }
 .cta-band p { margin: 0 auto; max-width: 52ch; color: #d6e4ef; }
 .cta-band .actions { margin-bottom: 0; }
 
-/* ---- Find my claim and error pages ---- */
+/* ---- Manage your claim (/find-my-claim) and error pages ---- */
 .sent-alert { display: flex; gap: 10px; align-items: flex-start; }
 .sent-alert p { margin: 0; }
 .sent-alert .icon { margin-top: 0.2em; }

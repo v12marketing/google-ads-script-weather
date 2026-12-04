@@ -25,6 +25,7 @@ export function startClaimPage(embedUrl: string | null): PublicPage {
     description: 'File a delivery damage claim online. Have your order details, photos and any receipts or estimates ready.',
     body: html`<h1>Start a claim</h1>
 <p class="lead">Fill in the form below to tell us what was damaged. You can add more photos and documents after you file.</p>
+<p class="small muted">Already have a claim number from us? You don't need to file again: <a href="/find-my-claim">manage your claim</a> instead.</p>
 
 <div class="grid-2">
   <section class="card" aria-labelledby="ready-title">
@@ -53,7 +54,7 @@ export function startClaimPage(embedUrl: string | null): PublicPage {
     <h2 id="after-title">After you submit</h2>
     <p>We'll email you your claim number right after you submit, with a private link to your claim page.
       If it isn't in your inbox within a few minutes, check your spam or junk folder.</p>
-    <p>Lost the email later? Use <a href="/find-my-claim">Find my claim</a> to get your link again.</p>
+    <p>Lost the email later? Use <a href="/find-my-claim">Manage your claim</a> to get your link again.</p>
   </div>
 </section>`,
   };

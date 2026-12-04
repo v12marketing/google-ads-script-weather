@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { formatClaimNumber } from '../../db/repo.js';
+import { formatClaimNumber, validClaimNumber } from '../../db/repo.js';
 import {
   EVENT_TEMPLATE_KEYS,
   STATUS_KEYS,
@@ -14,7 +14,7 @@ import {
 import { BUSINESS_TIME_ZONE } from '../../services/claim-fields.js';
 import type { AppContext } from '../../services/contracts.js';
 import type { JobRow } from '../../services/jobs.js';
-import { EMAIL_ONLY_TEMPLATE_KEYS, formatDate, formatMoney } from '../../services/templates.js';
+import { EMAIL_ONLY_TEMPLATE_KEYS, PORTAL_TEXT_EVENT_KEYS, formatDate, formatMoney } from '../../services/templates.js';
 import {
   adminCsrfToken,
   clientKey,
@@ -54,6 +54,7 @@ const REQUIRED_VARS: Partial<Record<TemplateKey, Array<keyof TemplateVars>>> = {
   login_code: ['code'],
   claim_links: ['claimList'],
   new_message: ['message'],
+  no_response_reminder: ['closeDate'],
 };
 
 const STATUS_NAMES: Record<StatusKey, string> = {
@@ -72,8 +73,23 @@ const EVENTS: Record<EventTemplateKey, { name: string; when: string }> = {
   confirmation: { name: 'New claim confirmation', when: 'Sent once when a new claim arrives and gets its claim number.' },
   new_message: { name: 'Message from the team', when: 'Sent when someone posts an update on the item that starts with the claimant prefix.' },
   login_code: { name: 'Sign-in code', when: 'Sent when the claimant opens their claim page in a new browser. Email only.' },
-  claim_links: { name: 'Claim links', when: 'Sent from "Find my claim", and from the claim lookup on this admin page. Email only.' },
+  claim_links: {
+    name: 'Claim links',
+    when: 'Sent from "Manage your claim" on the site (one claim for a claim number, every claim for an email address), and from the claim lookup on this admin page. Email only.',
+  },
   status_reply: { name: 'STATUS text reply', when: 'Text sent back when the claimant texts STATUS. Only the text message is used.' },
+  invitation: {
+    name: 'Invitation (claims the team opens)',
+    when: 'Sent instead of the confirmation to the claimant of a claim the team opened on the board, a few minutes after the item is created. Email only.',
+  },
+  no_response_reminder: {
+    name: 'No reply reminder',
+    when: 'Sent when a claim has waited on "more info needed" with no reply from the claimant.',
+  },
+  closed_no_response: {
+    name: 'Closed for no reply',
+    when: 'Sent instead of the closed message when the claim was closed automatically because the claimant never replied. Its claim page text replaces the closed text.',
+  },
 };
 
 const VAR_HELP: Record<keyof TemplateVars, string> = {
@@ -89,6 +105,8 @@ const VAR_HELP: Record<keyof TemplateVars, string> = {
   message: 'The team message (new message template)',
   code: 'The sign-in code (sign-in code template)',
   claimList: 'Claim numbers and links (claim links template)',
+  clientName: 'The retailer the claim is for, from the Client column (empty when not set)',
+  closeDate: 'Date the claim will be closed if the claimant still does not reply (no reply reminder only)',
 };
 const VAR_NAMES = Object.keys(VAR_HELP) as Array<keyof TemplateVars>;
 const PLACEHOLDER_RE = /\{\{\s*([^{}]*?)\s*\}\}/g;
@@ -385,7 +403,22 @@ ${claimSearchForm('')}
           .filter(([, k]) => k === key)
           .map(([label]) => label);
 
+      const days = (n: number) => `${n} day${n === 1 ? '' : 's'}`;
       const whenSent = (key: TemplateKey): string => {
+        if (key === 'confirmation' && board.columns.source) {
+          return `Sent once when a claim from the claim form (Source "${board.claimForm.sourceValue}") arrives and gets its claim number. Claims the team opens get the invitation instead.`;
+        }
+        if (key === 'invitation') {
+          return board.columns.source
+            ? `${EVENTS.invitation.when.replace('a few minutes', `${config.INVITE_DELAY_MINUTES} minutes`)} Not sent while the item's No contact box is ticked.`
+            : 'Not used: the board config has no Source column (columns.source), so every new claim gets the New claim confirmation.';
+        }
+        if (key === 'no_response_reminder' || key === 'closed_no_response') {
+          if (config.NO_RESPONSE_REMINDER_DAYS <= 0) return 'Not used: NO_RESPONSE_REMINDER_DAYS is 0.';
+          return key === 'no_response_reminder'
+            ? `Sent when a claim has waited ${days(config.NO_RESPONSE_REMINDER_DAYS)} on "more info needed" with no reply from the claimant. If they still don't reply, the claim is closed ${days(config.NO_RESPONSE_CLOSE_DAYS)} later.`
+            : EVENTS[key].when;
+        }
         if (!isStatusKey(key)) return EVENTS[key].when;
         const labels = boardLabels(key);
         if (!labels.length) return 'No board status label is mapped to this status, so it is never sent.';
@@ -417,6 +450,8 @@ ${claimSearchForm('')}
           message: 'Thanks for the photos. Could you also send a photo of the delivery label?',
           code: '483920',
           claimList: `HDC-000123 — ${portalUrl}\nHDC-000098 — ${baseUrl}/c/${token('sample-2')}`,
+          clientName: 'Example Furniture Co.',
+          closeDate: formatDate(new Date(Date.now() + config.NO_RESPONSE_CLOSE_DAYS * 24 * 60 * 60 * 1000).toISOString()),
         };
       };
 
@@ -459,6 +494,7 @@ ${claimSearchForm('')}
         const smsOnly = SMS_ONLY_TEMPLATE_KEYS.has(key);
         const portalOnly = PORTAL_ONLY_TEMPLATE_KEYS.has(key);
         const status = isStatusKey(key);
+        const hasPortalText = status || PORTAL_TEXT_EVENT_KEYS.has(key);
         const vars = sampleVars(key);
         const render = (text: string) => services.templates.render(text, vars);
         const chars = (text: string) => `${text.length} characters`;
@@ -473,7 +509,7 @@ ${claimSearchForm('')}
   ${emailOnly || portalOnly ? '' : html`<h3>Text message</h3>
   ${t.sms.trim() ? html`<p class="preview-sms">${render(t.sms)}</p>` : html`<p class="muted">No text message is sent for this.</p>`}
   <p class="small muted">${smsSummary(render(t.sms))}</p>`}
-  ${status ? html`<h3>Claim page</h3><div class="preview-portal">${textToHtml(render(t.portalText))}</div>` : ''}
+  ${hasPortalText ? html`<h3>Claim page</h3><div class="preview-portal">${textToHtml(render(t.portalText))}</div>` : ''}
 </section>`
           : '';
 
@@ -503,7 +539,7 @@ ${preview}
     : html`<label class="field"><span>Text message</span>
     <textarea name="sms" rows="4">${t.sms}</textarea>
     <span class="hint">${smsOnly ? '' : 'Leave empty to send no text. '}Start with "Home Delivery Claims:" and never include amounts. As typed: ${smsSummary(t.sms)}. With sample values: ${smsSummary(render(t.sms))}.</span></label>`}
-  ${status
+  ${hasPortalText
     ? html`<label class="field"><span>Claim page text ("what happens next")</span>
     <textarea name="portalText" rows="5">${t.portalText}</textarea>
     <span class="hint">${chars(t.portalText)}</span></label>`
@@ -526,7 +562,7 @@ ${preview}
   <summary>Original wording</summary>
   ${smsOnly || portalOnly ? '' : html`<p><strong>Subject:</strong> ${def.emailSubject}</p><pre class="plaintext">${def.emailBody}</pre>`}
   ${emailOnly || portalOnly ? '' : html`<p><strong>Text message:</strong></p><pre class="plaintext">${def.sms || '(none)'}</pre>`}
-  ${status ? html`<p><strong>Claim page text:</strong></p><pre class="plaintext">${def.portalText}</pre>` : ''}
+  ${hasPortalText ? html`<p><strong>Claim page text:</strong></p><pre class="plaintext">${def.portalText}</pre>` : ''}
 </details>
 
 ${edited
@@ -563,7 +599,7 @@ ${edited
           emailSubject: smsOnly || portalOnly ? current.emailSubject : (field(body, 'emailSubject') ?? ''),
           emailBody: smsOnly || portalOnly ? current.emailBody : (field(body, 'emailBody') ?? ''),
           sms: EMAIL_ONLY_TEMPLATE_KEYS.has(key) ? '' : portalOnly ? current.sms : (field(body, 'sms') ?? ''),
-          portalText: isStatusKey(key) ? (field(body, 'portalText') ?? '') : '',
+          portalText: isStatusKey(key) || PORTAL_TEXT_EVENT_KEYS.has(key) ? (field(body, 'portalText') ?? '') : '',
         };
         const problems = templateProblems(t);
 
@@ -653,6 +689,9 @@ ${list.length
       }
 
       const findClaims = (q: string): Claim[] | null => {
+        // A claim number exactly as the claim has it: ours, or a retailer's.
+        const exact = validClaimNumber(q) ? repo.getClaimByNumber(q) : null;
+        if (exact) return [exact];
         const m = /^HDC-?(\d{1,6})$/i.exec(q);
         if (m) {
           const c = repo.getClaimByNumber(formatClaimNumber(Number(m[1])));
@@ -664,7 +703,7 @@ ${list.length
           return c ? [c] : [];
         }
         if (q.includes('@') && q.length <= 254) return repo.findClaimsByEmail(q).slice(0, 50);
-        return null;
+        return validClaimNumber(q) ? [] : null;
       };
 
       const settlementState = (c: Claim): string => {
@@ -732,6 +771,8 @@ ${claimFlash(c, f)}
 <dl class="kv">
   ${row('Status', c.statusLabel ? `${c.statusLabel}${c.statusKey ? ` (${STATUS_NAMES[c.statusKey]})` : ''}` : 'Not set')}
   ${row('Claimant', c.claimantName)}
+  ${board.columns.client ? row('Client', c.clientName ?? '') : ''}
+  ${board.columns.damageType ? row('Damage type', c.damageType ?? '') : ''}
   ${row('Email', c.email ?? '')}
   ${row('Phone', c.phone ?? '')}
   ${row('Text messages', sms)}
@@ -739,6 +780,8 @@ ${claimFlash(c, f)}
   ${row('Settlement amount', formatMoney(c.settlementAmount))}
   ${row('Settlement', settlementState(c))}
   ${row('Received', formatDateTime(c.receivedAt))}
+  ${config.REQUIRE_TERMS_ACCEPTANCE || c.termsAcceptedAt ? row('Terms accepted', c.termsAcceptedAt ? formatDateTime(c.termsAcceptedAt) : 'Not yet') : ''}
+  ${c.closedForNoResponseAt ? row('Closed for no reply', formatDateTime(c.closedForNoResponseAt)) : c.awaitingSince && c.statusKey === 'more_info_needed' ? row('Waiting for a reply since', `${formatDateTime(c.awaitingSince)}${c.noResponseRemindedAt ? `; reminded ${formatDateTime(c.noResponseRemindedAt)}` : ''}`) : ''}
   ${row('Last updated', formatDateTime(c.updatedAt))}
   ${row('Messages', `${messages}${waitingMessages ? ` (${waitingMessages} waiting to reach Monday)` : ''}`)}
   ${row('Files', `${files}${waitingFiles ? ` (${waitingFiles} waiting to reach Monday)` : ''}`)}
@@ -775,7 +818,7 @@ ${claimFlash(c, f)}
           const found = findClaims(q);
           if (found === null) {
             status = 400;
-            body = html`<h1>Claims</h1>${alert('error', 'Enter a claim number like HDC-000123, a Monday item id or an email address.')}${claimSearchForm(q)}`;
+            body = html`<h1>Claims</h1>${alert('error', 'Enter a claim number (ours, like HDC-000123, or the retailer\'s), a Monday item id or an email address.')}${claimSearchForm(q)}`;
           } else if (found.length === 0) {
             status = 404;
             body = html`<h1>Claims</h1>${alert('info', 'No claim found.')}${claimSearchForm(q)}`;
@@ -787,7 +830,7 @@ ${claimFlash(c, f)}
 <div class="table-wrap"><table class="data">
   <thead><tr><th scope="col">Claim</th><th scope="col">Claimant</th><th scope="col">Status</th><th scope="col">Received</th></tr></thead>
   <tbody>${found.map(
-    (c) => html`<tr><td><a href="/admin/claims?q=${c.claimNumber}">${c.claimNumber}</a></td><td>${c.claimantName}</td><td>${c.statusLabel ?? ''}</td><td class="nowrap">${formatDate(c.receivedAt)}</td></tr>`,
+    (c) => html`<tr><td><a href="/admin/claims?q=${encodeURIComponent(c.claimNumber)}">${c.claimNumber}</a></td><td>${c.claimantName}</td><td>${c.statusLabel ?? ''}</td><td class="nowrap">${formatDate(c.receivedAt)}</td></tr>`,
   )}</tbody>
 </table></div>`;
           }

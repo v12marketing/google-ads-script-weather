@@ -9,20 +9,20 @@ const TEASER_IDS = ['how-long', 'status', 'payment', 'bank-safe'];
 export function homePage(): PublicPage {
   const teaser = FAQ.filter((f) => TEASER_IDS.includes(f.id));
   return {
-    title: 'File a delivery damage claim online',
+    title: 'Manage your delivery damage claim',
     description:
-      'Delivery damaged? File a claim online with photos, follow its progress on your private claim page, and get paid by check or direct deposit.',
+      'Check your delivery damage claim, message the claims team and add photos or repair estimates on your private claim page. No claim yet? File one online.',
     body: html`<section class="hero" aria-labelledby="hero-title">
   <div class="hero-text">
     <p class="eyebrow">${SITE.deliveryCompanyName ? html`<span>For deliveries by <span class="nowrap">${SITE.deliveryCompanyName}</span></span>` : 'Delivery damage claims'}</p>
-    <h1 id="hero-title">Delivery damaged? File a claim online.</h1>
-    <p class="lead">Tell us what happened and add a few photos. We'll review your claim, keep you updated by email or
-      text, and pay approved claims by check or direct deposit.</p>
+    <h1 id="hero-title">Your delivery damage claim, in one place.</h1>
+    <p class="lead">Check where your claim stands, message our claims team, and add photos, receipts or repair estimates.
+      Enter your claim number and we'll email you a private link to your claim page. There's no account or password.</p>
     <div class="actions">
-      <a class="btn btn-primary btn-lg" href="/start-a-claim">Start a claim</a>
-      <a class="btn btn-secondary btn-lg" href="/find-my-claim">Find my claim</a>
+      <a class="btn btn-primary btn-lg" href="/find-my-claim">Manage your claim</a>
+      <a class="btn btn-secondary btn-lg" href="/start-a-claim">File a claim</a>
     </div>
-    <p class="small muted">Already filed? Your confirmation email has a private link to your claim.</p>
+    <p class="small muted">Had an email from us? It has a private link straight to your claim page. Delivery damaged and no claim yet? File one online.</p>
   </div>
   <div class="hero-art">${heroArt}</div>
 </section>
@@ -31,16 +31,18 @@ export function homePage(): PublicPage {
   <h2 id="how-title">How it works</h2>
   <ol class="steps">
     <li class="step">
-      <span class="step-icon">${icon('camera')}</span>
+      <span class="step-icon">${icon('mail')}</span>
       <span class="step-num" aria-hidden="true">Step 1</span>
-      <h3>File your claim with photos</h3>
-      <p>Fill in the online claim form and add photos of the damage. You'll get your claim number by email right away.</p>
+      <h3>Get your claim page</h3>
+      <p>If your claim has been passed to us, we email you your claim number and a private link. If not, file a claim online
+        and you'll get them right away.</p>
     </li>
     <li class="step">
-      <span class="step-icon">${icon('chat')}</span>
+      <span class="step-icon">${icon('camera')}</span>
       <span class="step-num" aria-hidden="true">Step 2</span>
-      <h3>We review and keep you updated</h3>
-      <p>Our claims team reviews your claim. We email you at every step, and text you too if you choose.</p>
+      <h3>Add photos and keep in touch</h3>
+      <p>Add photos, receipts or repair estimates and message our team on your claim page. We email you at every step, and
+        text you too if you choose.</p>
     </li>
     <li class="step">
       <span class="step-icon">${icon('payment')}</span>
@@ -54,7 +56,7 @@ export function homePage(): PublicPage {
 
 <section class="section grid-2" aria-label="Before you start">
   <div class="card">
-    <h2>What you'll need</h2>
+    <h2>What you'll need to file a claim</h2>
     ${checklist(WHAT_YOU_NEED)}
     <p class="small muted">Don't have everything? You can still file now and add documents later.</p>
   </div>
