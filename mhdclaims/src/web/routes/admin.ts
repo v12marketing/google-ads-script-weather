@@ -175,7 +175,8 @@ function placeholders(text: string): string[] {
   return [...text.matchAll(PLACEHOLDER_RE)].map((m) => m[1]!);
 }
 
-function templateProblems(t: MessageTemplate): string[] {
+// closing: NO_RESPONSE_CLOSE_DAYS is above 0, so the reminder must give the closing date.
+function templateProblems(t: MessageTemplate, o: { closing: boolean }): string[] {
   const problems: string[] = [];
   const fields: Array<[string, string]> = [
     ['Email subject', t.emailSubject],
@@ -194,6 +195,7 @@ function templateProblems(t: MessageTemplate): string[] {
   }
   if (uses(t.sms, 'amountClaimed')) problems.push('{{amountClaimed}} must not be used in text messages.');
   for (const name of REQUIRED_VARS[t.key] ?? []) {
+    if (name === 'closeDate' && !o.closing) continue;
     if (!uses(t.emailBody, name)) problems.push(`The email body must include {{${name}}}.`);
   }
   if (SMS_ONLY_TEMPLATE_KEYS.has(t.key)) {
@@ -415,9 +417,12 @@ ${claimSearchForm('')}
         }
         if (key === 'no_response_reminder' || key === 'closed_no_response') {
           if (config.NO_RESPONSE_REMINDER_DAYS <= 0) return 'Not used: NO_RESPONSE_REMINDER_DAYS is 0.';
-          return key === 'no_response_reminder'
-            ? `Sent when a claim has waited ${days(config.NO_RESPONSE_REMINDER_DAYS)} on "more info needed" with no reply from the claimant. If they still don't reply, the claim is closed ${days(config.NO_RESPONSE_CLOSE_DAYS)} later.`
-            : EVENTS[key].when;
+          const closing = config.NO_RESPONSE_CLOSE_DAYS > 0;
+          if (key === 'closed_no_response') return closing ? EVENTS[key].when : 'Not used: NO_RESPONSE_CLOSE_DAYS is 0, so claims are never closed for no reply.';
+          const waited = `Sent when a claim has waited ${days(config.NO_RESPONSE_REMINDER_DAYS)} on "more info needed" with no reply from the claimant.`;
+          return closing
+            ? `${waited} If they still don't reply, the claim is closed at the end of the day ${days(config.NO_RESPONSE_CLOSE_DAYS)} later.`
+            : `${waited} Claims aren't closed for no reply (NO_RESPONSE_CLOSE_DAYS is 0), so it gives no closing date; while that is so, an edited reminder that uses {{closeDate}} isn't used and the default is sent instead.`;
         }
         if (!isStatusKey(key)) return EVENTS[key].when;
         const labels = boardLabels(key);
@@ -601,7 +606,7 @@ ${edited
           sms: EMAIL_ONLY_TEMPLATE_KEYS.has(key) ? '' : portalOnly ? current.sms : (field(body, 'sms') ?? ''),
           portalText: isStatusKey(key) || PORTAL_TEXT_EVENT_KEYS.has(key) ? (field(body, 'portalText') ?? '') : '',
         };
-        const problems = templateProblems(t);
+        const problems = templateProblems(t, { closing: config.NO_RESPONSE_CLOSE_DAYS > 0 });
 
         if (field(body, 'action') === 'preview') {
           const flash = problems.length ? alert('info', html`<ul>${problems.map((p) => html`<li>${p}</li>`)}</ul>`) : undefined;
@@ -723,6 +728,9 @@ ${list.length
           case 'link-not-sent':
             notes.push(alert('error', 'Nothing was sent: this claim has no email address.'));
             break;
+          case 'link-no-contact':
+            notes.push(alert('error', "Nothing was sent: No contact is ticked on the item. Untick it first if the claimant should get their link."));
+            break;
           case 'send-failed':
             notes.push(alert('error', 'Sending failed. Try again in a few minutes; the logs have details.'));
             break;
@@ -776,6 +784,7 @@ ${claimFlash(c, f)}
   ${row('Email', c.email ?? '')}
   ${row('Phone', c.phone ?? '')}
   ${row('Text messages', sms)}
+  ${board.columns.noContact ? row('No contact', c.noContact ? 'Ticked: nothing automated is sent to the claimant' : 'Not ticked') : ''}
   ${row('Amount claimed', formatMoney(c.amountClaimed))}
   ${row('Settlement amount', formatMoney(c.settlementAmount))}
   ${row('Settlement', settlementState(c))}
@@ -849,6 +858,8 @@ ${claimFlash(c, f)}
         if (!claim) return noClaim(reply);
         if (unconfirmed(req, reply)) return reply;
         if (!claim.email?.trim()) return reply.redirect(backTo(claim, 'link-not-sent'), 303);
+        // The notifier would hold it back too (with a note on the item); say so here instead.
+        if (claim.noContact) return reply.redirect(backTo(claim, 'link-no-contact'), 303);
         try {
           const claimList = `${claim.claimNumber} — ${services.tokens.portalUrl(claim)}`;
           const res = await services.notifier.notify(claim, 'claim_links', { claimList });

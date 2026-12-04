@@ -52,6 +52,7 @@ interface ClaimRow {
   no_response_reminded_at: string | null;
   closed_for_no_response_at: string | null;
   terms_accepted_at: string | null;
+  no_contact: number;
   received_at: string;
   updated_at: string;
 }
@@ -59,6 +60,7 @@ interface ClaimRow {
 const toClaim = (r: ClaimRow): Claim => ({
   itemId: r.item_id,
   claimNumber: r.claim_number,
+  seq: r.seq,
   claimantName: r.claimant_name,
   firstName: r.first_name,
   email: r.email,
@@ -88,6 +90,7 @@ const toClaim = (r: ClaimRow): Claim => ({
   noResponseRemindedAt: r.no_response_reminded_at,
   closedForNoResponseAt: r.closed_for_no_response_at,
   termsAcceptedAt: r.terms_accepted_at,
+  noContact: r.no_contact === 1,
   receivedAt: r.received_at,
   updatedAt: r.updated_at,
 });
@@ -144,6 +147,7 @@ export type ClaimPatch = Partial<{
   noResponseRemindedAt: string | null;
   closedForNoResponseAt: string | null;
   termsAcceptedAt: string | null;
+  noContact: boolean;
 }>;
 
 const PATCH_COLUMNS: Record<keyof ClaimPatch, string> = {
@@ -179,6 +183,7 @@ const PATCH_COLUMNS: Record<keyof ClaimPatch, string> = {
   noResponseRemindedAt: 'no_response_reminded_at',
   closedForNoResponseAt: 'closed_for_no_response_at',
   termsAcceptedAt: 'terms_accepted_at',
+  noContact: 'no_contact',
 };
 
 export { claimSeqOf, formatClaimNumber, normaliseClaimNumber, validClaimNumber } from '../domain/claim-number.js';
@@ -194,12 +199,17 @@ export class Repo {
   }
 
   // Claim numbers are stored normalised (domain/claim-number.ts), so any spacing
-  // or letter case finds the claim.
+  // or letter case finds the claim. One of our HDC numbers that no claim goes by
+  // finds the claim with that sequence number: the claimant's first emails gave
+  // it before the team switched the claim to the retailer's number, and they
+  // may still use it.
   getClaimByNumber(claimNumber: string): Claim | null {
-    const r = this.db.prepare('SELECT * FROM claims WHERE claim_number = ?').get(normaliseClaimNumber(claimNumber)) as
-      | ClaimRow
-      | undefined;
-    return r ? toClaim(r) : null;
+    const n = normaliseClaimNumber(claimNumber);
+    const r = this.db.prepare('SELECT * FROM claims WHERE claim_number = ?').get(n) as ClaimRow | undefined;
+    if (r) return toClaim(r);
+    const seq = claimSeqOf(n);
+    const bySeq = seq === null ? undefined : (this.db.prepare('SELECT * FROM claims WHERE seq = ?').get(seq) as ClaimRow | undefined);
+    return bySeq ? toClaim(bySeq) : null;
   }
 
   // The claim (other than exceptItemId) that has this number, or whose own
@@ -215,16 +225,19 @@ export class Repo {
   }
 
   // Gives the claim a number the team typed on the board. 'taken' when another
-  // claim has it (or it is another claim's own HDC number). Our own sequence
-  // moves past an HDC number taken this way, as at intake, so it is never handed
-  // out again.
+  // claim has it (or it is another claim's own HDC number). Of our own HDC
+  // numbers only the claim's own is accepted ('invalid' otherwise): one that
+  // was never handed out would move the sequence past it for good (a typo of
+  // HDC-1000152 for HDC-000152 would number every later claim from there).
+  // Intake still keeps any free HDC number an item arrives with (createClaim),
+  // for items taken in again after a restore.
   renumberClaim(itemId: string, claimNumber: string): 'changed' | 'taken' | 'invalid' {
     const n = validClaimNumber(claimNumber);
     if (!n) return 'invalid';
     return this.db.transaction(() => {
-      if (this.claimHoldingNumber(n, itemId)) return 'taken' as const;
       const seq = claimSeqOf(n);
-      if (seq !== null) this.db.prepare('UPDATE claim_number_seq SET last = MAX(last, ?) WHERE id = 1').run(seq);
+      if (seq !== null && seq !== this.getClaim(itemId)?.seq) return 'invalid' as const;
+      if (this.claimHoldingNumber(n, itemId)) return 'taken' as const;
       this.db.prepare('UPDATE claims SET claim_number = ?, updated_at = ? WHERE item_id = ?').run(n, nowIso(), itemId);
       return 'changed' as const;
     })();
@@ -522,6 +535,13 @@ export class Repo {
   markEventProcessed(eventKey: string): boolean {
     return this.db.prepare('INSERT OR IGNORE INTO processed_events (event_key, created_at) VALUES (?, ?)').run(eventKey, nowIso())
       .changes === 1;
+  }
+
+  // Removes one key, for the few that record work still to do rather than work
+  // done (e.g. intake's pending contact re-sync after a renumbering). Never for
+  // a key that stops something being sent twice.
+  forgetEvent(eventKey: string): void {
+    this.db.prepare('DELETE FROM processed_events WHERE event_key = ?').run(eventKey);
   }
 
   // Claims with this (E.164) phone, most recently received first.

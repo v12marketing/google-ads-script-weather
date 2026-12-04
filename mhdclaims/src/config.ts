@@ -59,10 +59,13 @@ const EnvSchema = z.object({
   // (the retailer's claim number, the client, No contact).
   INVITE_DELAY_MINUTES: z.coerce.number().min(0).default(10),
   // A claim left on "More info needed" with no reply gets a reminder after this
-  // many days, and is closed this many days after the reminder. 0 turns the
-  // reminder (and the closing) off. Decimals are allowed, for trying it out.
+  // many days, and is closed at the end of the day (New York time) this many
+  // days after the reminder. NO_RESPONSE_REMINDER_DAYS=0 turns the reminder and
+  // the closing off, including for reminders and closes already queued;
+  // NO_RESPONSE_CLOSE_DAYS=0 keeps the reminder but never closes the claim (the
+  // reminder then gives no closing date). Decimals are allowed, for trying it out.
   NO_RESPONSE_REMINDER_DAYS: z.coerce.number().min(0).default(7),
-  NO_RESPONSE_CLOSE_DAYS: z.coerce.number().positive().default(7),
+  NO_RESPONSE_CLOSE_DAYS: z.coerce.number().min(0).default(7),
   // The claimant accepts the terms (and chooses texts) the first time they open
   // the claim page, before anything else on it.
   REQUIRE_TERMS_ACCEPTANCE: z

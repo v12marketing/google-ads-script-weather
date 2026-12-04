@@ -187,6 +187,11 @@ const MIGRATIONS: string[] = [
   -- When the claimant accepted the terms on the claim page.
   ALTER TABLE claims ADD COLUMN terms_accepted_at TEXT;
   `,
+  `
+  -- The item's optional No contact box (columns.noContact): while it is ticked,
+  -- nothing automated goes to the claimant (services/notifier.ts).
+  ALTER TABLE claims ADD COLUMN no_contact INTEGER NOT NULL DEFAULT 0;
+  `,
 ];
 
 export function openDb(dataDir: string): Db {

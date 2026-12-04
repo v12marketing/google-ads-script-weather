@@ -1,5 +1,6 @@
 import { statusKeyForLabel } from '../board-config.js';
-import { addSystemMessageOnce, columnText } from './claim-fields.js';
+import { html } from '../web/html.js';
+import { addSystemMessageOnce, columnText, onceFor } from './claim-fields.js';
 import type { CoreContext, Services, StatusService } from './contracts.js';
 
 // Labels as Monday shows them, compared case- and whitespace-insensitively.
@@ -53,7 +54,9 @@ export function createStatusService(ctx: CoreContext, services: Services): Statu
     const statusLabel = stillShown ? (claim.statusLabel ?? label) : current;
     const key = statusKeyForLabel(board, statusLabel);
     if (!key || !statusLabel) {
-      // Internal label: nothing for the claimant.
+      // Internal label: nothing for the claimant. The team has moved the claim
+      // on, so it ends a close for no reply (no-response.ts).
+      services.noResponse.statusChanged(claim, null, `status:${eventId ?? `${itemId}:internal`}`);
       log.info({ itemId }, 'status: internal status, no message');
       if (doneKey) repo.markEventProcessed(doneKey);
       return;
@@ -65,9 +68,29 @@ export function createStatusService(ctx: CoreContext, services: Services): Statu
     // "Claim received".
     const isReceived = key === 'received';
     const eventKey = isReceived ? `confirmation:${itemId}` : `status:${eventId ?? `${itemId}:${key}`}`;
-    // More info needed starts the wait for the claimant's reply; other statuses
-    // end a "closed for no reply" that no longer applies (no-response.ts).
-    claim = services.noResponse.statusChanged(claim, key, eventKey);
+    // More info needed starts the wait for the claimant's reply; the
+    // integration's own close for no reply gets its own message (no-response.ts).
+    const changed = services.noResponse.statusChanged(claim, key, eventKey);
+    claim = changed.claim;
+
+    // A claim the team opened hears from us first by its invitation: it goes
+    // out now if it hasn't (not for "received", which sends nothing to these
+    // claims). While it can't (the team has been told why), neither this
+    // status's message nor its settlement document goes. With No contact ticked
+    // the notifier and the settlement service hold them back themselves.
+    if (!isReceived && !claim.noContact && !(await services.intake.inviteFirst(itemId))) {
+      await onceFor(ctx, `${eventKey}:held-for-invitation`, (once) =>
+        monday.createUpdate(
+          itemId,
+          html`<p>Not sent to the claimant: their invitation hasn't gone out yet (see the note on this item), and it must be the first thing they get from us. Held back: the "${statusLabel}" status message${key === 'settlement_offered' ? ' and the settlement document' : ''}. If they should still get it, set the status again once the invitation has gone out.</p>`
+            .value,
+          once,
+        ),
+      );
+      if (doneKey) repo.markEventProcessed(doneKey);
+      return;
+    }
+    claim = repo.getClaim(itemId) ?? claim;
 
     if (key === 'settlement_offered') {
       await services.settlement.sendSettlement(claim);
@@ -90,7 +113,7 @@ export function createStatusService(ctx: CoreContext, services: Services): Statu
     // settlement_signed: the template carries the payment form link. A claim
     // the integration closed because the claimant never replied gets its own
     // closing message.
-    const template = key === 'closed' && claim.closedForNoResponseAt ? 'closed_no_response' : key;
+    const template = key === 'closed' && changed.closedForNoResponse ? 'closed_no_response' : key;
     await services.notifier.notify(claim, template, {}, { eventKey });
     if (doneKey) repo.markEventProcessed(doneKey);
   }

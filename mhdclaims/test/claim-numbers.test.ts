@@ -1,9 +1,10 @@
 import type { FastifyInstance } from 'fastify';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseHighLevelWebhook } from '../src/adapters/highlevel/webhook.js';
 import { claimColumnIds } from '../src/services/claim-fields.js';
 import { claimNumberIndex, normaliseClaimNumber, validClaimNumber } from '../src/domain/claim-number.js';
 import { routeInbound } from '../src/services/messaging.js';
+import { hashPassword } from '../src/web/admin-auth.js';
 import { buildApp } from '../src/web/app.js';
 import { addClaimItem, makeTestEnv, type TestEnv } from './helpers.js';
 
@@ -12,6 +13,7 @@ import { addClaimItem, makeTestEnv, type TestEnv } from './helpers.js';
 
 const apps: FastifyInstance[] = [];
 afterEach(async () => {
+  vi.restoreAllMocks();
   await Promise.all(apps.splice(0).map((a) => a.close()));
 });
 
@@ -41,11 +43,23 @@ async function typeNumber(env: TestEnv, itemId: string, text: string | null) {
 describe('claim number rules', () => {
   it('normalises and validates any retailer format, keeping HDC- for exactly ours', () => {
     expect(normaliseClaimNumber('  bobs   12345 ')).toBe('BOBS 12345');
-    for (const ok of ['12', 'MHD-2026/0042', 'bob_s.778#2', 'a'.repeat(40), 'HDC-000123', 'HDC-1234567']) {
+    // A plain slash, and dots between or before digits, are fine.
+    for (const ok of ['12', 'MHD-2026/0042', 'bob_s.778#2', `${'a'.repeat(39)}1`, 'HDC-000123', 'HDC-1234567', 'BOB/12345', 'REF.AB12', '1.5']) {
       expect(validClaimNumber(ok), ok).toBe(normaliseClaimNumber(ok));
     }
     // Too short or long, other characters, or a mistyped number of ours.
-    for (const bad of ['', '1', 'a'.repeat(41), "bob's 1", 'A,B', 'x;drop', 'HDC-12', 'HDC 000123', 'hdc000123', 'HDC-0000123', 'HDC-000000']) {
+    for (const bad of ['', '1', `${'a'.repeat(40)}1`, "bob's 1", 'A,B', 'x;drop', 'HDC-12', 'HDC 000123', 'hdc000123', 'HDC-0000123', 'HDC-000000']) {
+      expect(validClaimNumber(bad), bad).toBeNull();
+    }
+  });
+
+  it('refuses what the team types when there is no number yet, and anything that reads like a web address', () => {
+    // No digit: a placeholder, not a claim number.
+    for (const bad of ['N/A', 'TBD', 'NONE', 'PENDING', '--', 'SEE NOTES', 'a'.repeat(40), 'na', '#.#']) {
+      expect(validClaimNumber(bad), bad).toBeNull();
+    }
+    // Would turn into a link in the claimant's mail app.
+    for (const bad of ['EVIL.COM/LOGIN', 'evil.com', 'www.x1.net', 'WWW.EVIL1', 'shop.co.uk/1', 'login.example.com/2', 'x1.io', 'a1 b.cd 2']) {
       expect(validClaimNumber(bad), bad).toBeNull();
     }
   });
@@ -56,6 +70,23 @@ describe('claim number rules', () => {
     expect(claimNumberIndex('HDC-0000011', 'HDC-000001')).toBe(-1);
     expect(claimNumberIndex('xMHD-1', 'MHD-1')).toBe(-1);
     expect(claimNumberIndex(null, 'MHD-1')).toBe(-1);
+    expect(claimNumberIndex('Re: Claim HDC-000001: we still need your reply', 'HDC-000001')).toBe(10);
+    expect(claimNumberIndex('(HDC-000001).', 'HDC-000001')).toBe(1);
+  });
+
+  it('only looks for numbers of 4 or more characters with a digit, and not inside a longer one joined by - / . _ #', () => {
+    // Short numbers turn up in ordinary text.
+    expect(claimNumberIndex('I sent 12 photos', '12')).toBe(-1);
+    expect(claimNumberIndex('Box A1 was crushed', 'A1')).toBe(-1);
+    expect(claimNumberIndex('about 123 of them', '123')).toBe(-1);
+    expect(claimNumberIndex('claim ABCD please', 'ABCD')).toBe(-1);
+    expect(claimNumberIndex('claim 1234 please', '1234')).toBe(6);
+    // Part of a phone number, a date or another reference.
+    expect(claimNumberIndex('call me on 603-555-4471', '4471')).toBe(-1);
+    expect(claimNumberIndex('order 4471-B', '4471')).toBe(-1);
+    expect(claimNumberIndex('ref MHD/4471', '4471')).toBe(-1);
+    expect(claimNumberIndex('claim #4471, thanks', '4471')).toBe(7);
+    expect(claimNumberIndex('claim 4471.', '4471')).toBe(6);
   });
 });
 
@@ -119,18 +150,25 @@ describe('a claim number typed after intake', () => {
     expect(pay.searchParams.get(env.board.paymentForm.claimNumberParam)).toBe('BOBS 55-123');
     expect(pay.searchParams.get(env.board.paymentForm.signatureParam)).toBe(env.ctx.services.payment.paymentSignature('BOBS 55-123'));
     expect(env.ctx.services.templates.vars(claim).claimNumber).toBe('BOBS 55-123');
-    // The old number no longer finds the claim (so a payment link sent with it won't verify).
-    expect(env.ctx.repo.getClaimByNumber('HDC-000001')).toBeNull();
+    // The claimant's first emails gave HDC-000001, so it still finds the claim.
+    expect(env.ctx.repo.getClaimByNumber('hdc-000001')!.itemId).toBe(item.id);
   });
 
-  it('warns the team when a payment form link was already out', async () => {
-    const env = makeTestEnv();
-    const item = await intakeItem(env);
-    env.ctx.repo.updateClaim(item.id, { settlementSignedAt: new Date().toISOString() });
-    await typeNumber(env, item.id, 'MHD-9');
-    expect(updatesOn(env, item.id)[0]).toBe(
-      "Claim number changed to MHD-9.\nThe payment form link emailed before this change won't verify any more. The claimant should use the one on their claim page.",
-    );
+  it('is refused once a settlement document has gone out with the claim number', async () => {
+    for (const sent of [{ settlementSentAt: new Date().toISOString() }, { settlementSignedAt: new Date().toISOString() }, { settlementAttemptAt: new Date().toISOString() }]) {
+      const env = makeTestEnv();
+      const item = await intakeItem(env);
+      env.ctx.repo.updateClaim(item.id, sent);
+      await typeNumber(env, item.id, 'MHD-9');
+      const claim = env.ctx.repo.getClaim(item.id)!;
+      expect(claim.claimNumber).toBe('HDC-000001');
+      expect(claimNumberOnBoard(env, item.id)).toBe('HDC-000001');
+      expect(updatesOn(env, item.id)).toEqual(['Claim number not changed: the settlement document already went out with HDC-000001. It has been put back in the column.']);
+      expect(env.highlevel.contacts.get(claim.highlevelContactId!)!.customFields.claim_number).toBe('HDC-000001');
+      // Once per value typed.
+      await typeNumber(env, item.id, 'MHD-9');
+      expect(updatesOn(env, item.id)).toHaveLength(1);
+    }
   });
 
   it('puts the claim number back when the column is cleared', async () => {
@@ -170,13 +208,90 @@ describe('a claim number typed after intake', () => {
     expect(numberWrites(env, item.id).filter((v) => v === 'HDC-000002').length).toBeGreaterThanOrEqual(4);
   });
 
-  it('adopts one of our own numbers only if it is free, and never hands it out again', async () => {
+  it("of our own numbers accepts only the claim's own, so a typo can't move the sequence on", async () => {
     const env = makeTestEnv();
     const item = await intakeItem(env);
-    await typeNumber(env, item.id, 'HDC-000500');
-    expect(env.ctx.repo.getClaim(item.id)!.claimNumber).toBe('HDC-000500');
+    for (const typo of ['HDC-000500', 'HDC-1000152', 'HDC-999999999']) {
+      await typeNumber(env, item.id, typo);
+      expect(env.ctx.repo.getClaim(item.id)!.claimNumber, typo).toBe('HDC-000001');
+      expect(claimNumberOnBoard(env, item.id), typo).toBe('HDC-000001');
+    }
+    expect(updatesOn(env, item.id)).toEqual(
+      ['HDC-000500', 'HDC-1000152', 'HDC-999999999'].map(
+        (n) => `The claim number "${n}" can't be used, so this claim keeps HDC-000001, which has been put back in the column. HDC numbers are given out by the integration, one per claim; this claim's own is HDC-000001.`,
+      ),
+    );
+    // The sequence carries on from where it was.
+    const next = await intakeItem(env, { email: 'n@example.com', phone: '+16035550108' });
+    expect(env.ctx.repo.getClaim(next.id)!.claimNumber).toBe('HDC-000002');
+    expect(env.ctx.repo.renumberClaim(item.id, 'HDC-000777')).toBe('invalid');
+
+    // Back to its own number from a retailer's is fine.
+    await typeNumber(env, item.id, 'MHD 4471');
+    expect(env.ctx.repo.getClaim(item.id)!.claimNumber).toBe('MHD 4471');
+    await typeNumber(env, item.id, 'hdc-000001');
+    expect(env.ctx.repo.getClaim(item.id)!.claimNumber).toBe('HDC-000001');
+  });
+
+  it('keeps an HDC number an item arrives with at intake (a restore) and moves the sequence past it, as before', async () => {
+    const env = makeTestEnv();
+    const restored = await intakeItem(env, {}, 'HDC-000500');
+    expect(env.ctx.repo.getClaim(restored.id)!.claimNumber).toBe('HDC-000500');
     const next = await intakeItem(env, { email: 'n@example.com', phone: '+16035550108' });
     expect(env.ctx.repo.getClaim(next.id)!.claimNumber).toBe('HDC-000501');
+  });
+
+  it("re-syncs the contact's claim number on a later refresh when it failed right after the renumbering", async () => {
+    const env = makeTestEnv();
+    const item = await intakeItem(env);
+    env.monday.setText(item.id, env.board.columns.claimNumber, 'MHD 4471');
+    env.highlevel.failNext = 1;
+    await expect(env.ctx.services.intake.refreshClaim(item.id)).rejects.toThrow(/simulated failure/);
+    const claim = env.ctx.repo.getClaim(item.id)!;
+    expect(claim.claimNumber).toBe('MHD 4471');
+    expect(env.highlevel.contacts.get(claim.highlevelContactId!)!.customFields.claim_number).toBe('HDC-000001');
+
+    // The job's retry (or any later refresh) finds the claim already renumbered, and still syncs.
+    await env.ctx.services.intake.refreshClaim(item.id);
+    expect(env.highlevel.contacts.get(claim.highlevelContactId!)!.customFields.claim_number).toBe('MHD 4471');
+    expect(updatesOn(env, item.id)).toEqual(['Claim number changed to MHD 4471.']);
+    // Done: the next refresh leaves HighLevel alone.
+    const upserts = () => env.highlevel.calls.filter((c) => c.method === 'upsertContact').length;
+    const before = upserts();
+    await env.ctx.services.intake.refreshClaim(item.id);
+    expect(upserts()).toBe(before);
+  });
+
+  it("doesn't write ours over a number the team typed while the item was being read", async () => {
+    const env = makeTestEnv();
+    const item = addClaimItem(env);
+    // The item as intake reads it has no claim number; the team types the
+    // retailer's a moment later, before the write-back.
+    const getItem = env.monday.getItem.bind(env.monday);
+    let reads = 0;
+    vi.spyOn(env.monday, 'getItem').mockImplementation(async (id, columns) => {
+      const it = await getItem(id, columns);
+      if (++reads === 1) env.monday.setText(item.id, env.board.columns.claimNumber, 'mhd 4471');
+      return it;
+    });
+    await env.ctx.services.intake.handleItemCreated(item.id);
+    expect(numberWrites(env, item.id)).toEqual([]);
+    expect(claimNumberOnBoard(env, item.id)).toBe('mhd 4471');
+    // Monday's webhook for the team's edit refreshes the claim, which takes it up.
+    await env.ctx.services.intake.refreshClaim(item.id);
+    expect(env.ctx.repo.getClaim(item.id)!.claimNumber).toBe('MHD 4471');
+
+    // After intake too: the column is cleared, and the team types again before ours goes back.
+    reads = 0;
+    env.monday.setText(item.id, env.board.columns.claimNumber, null);
+    vi.mocked(env.monday.getItem).mockImplementation(async (id, columns) => {
+      const it = await getItem(id, columns);
+      if (++reads === 1) env.monday.setText(item.id, env.board.columns.claimNumber, 'BOBS-12');
+      return it;
+    });
+    await env.ctx.services.intake.refreshClaim(item.id);
+    expect(numberWrites(env, item.id)).toEqual([]);
+    expect(claimNumberOnBoard(env, item.id)).toBe('BOBS-12');
   });
 
   it('arrives by webhook from the Claim # column, and our own write-back does not loop', async () => {
@@ -217,6 +332,56 @@ describe('a claim number typed after intake', () => {
     await env.ctx.jobs.drain();
     expect(env.monday.callsTo('changeColumnValues')).toHaveLength(writes);
     expect(updatesOn(env, item.id)).toEqual(['Claim number changed to MHD 7.']);
+  });
+});
+
+describe('an old HDC number after the claim took a retailer\'s', () => {
+  async function renumbered() {
+    const env = makeTestEnv();
+    const item = await intakeItem(env);
+    await typeNumber(env, item.id, 'MHD 4471');
+    env.highlevel.emails.length = 0;
+    return { env, item, claim: env.ctx.repo.getClaim(item.id)! };
+  }
+
+  it('still finds the claim: claim lookups, the admin search and email replies', async () => {
+    const { env, item, claim } = await renumbered();
+    expect(env.ctx.repo.getClaimByNumber('HDC-000001')?.itemId).toBe(item.id);
+    expect(claim.seq).toBe(1);
+    // Only exactly ours, and only when no claim goes by it.
+    expect(env.ctx.repo.getClaimByNumber('HDC-000002')).toBeNull();
+    expect(env.ctx.repo.getClaimByNumber('HDC 000001')).toBeNull();
+
+    // "Manage your claim" by number.
+    await env.ctx.services.auth.sendClaimLinkForNumber('HDC-000001');
+    await vi.waitFor(() => expect(env.highlevel.emails).toHaveLength(1));
+    expect(env.highlevel.emails[0]!.text).toContain(`MHD 4471 — ${env.ctx.services.tokens.portalUrl(claim)}`);
+
+    // A reply quoting our first email, from a contact with a newer claim.
+    const other = await intakeItem(env, { email: 'jane@example.com', phone: '+16035550100' });
+    const otherClaim = env.ctx.repo.getClaim(other.id)!;
+    expect(otherClaim.highlevelContactId).toBe(claim.highlevelContactId);
+    const route = routeInbound(env.ctx.repo.findClaimsByContact(claim.highlevelContactId!), {
+      channel: 'email',
+      subject: "Re: We've received your claim (HDC-000001)",
+      body: 'Here are the photos',
+    });
+    expect(route?.claim.itemId).toBe(item.id);
+  });
+
+  it('finds the claim in the admin search', async () => {
+    const passwordHash = await hashPassword('pw-for-tests');
+    const env = makeTestEnv({ config: { ADMIN_PASSWORD_HASH: passwordHash } });
+    const item = await intakeItem(env);
+    await typeNumber(env, item.id, 'MHD 4471');
+    const app = await buildApp(env.ctx);
+    apps.push(app);
+    const auth = { authorization: `Basic ${Buffer.from('admin:pw-for-tests').toString('base64')}` };
+    for (const q of ['HDC-000001', 'hdc-1', '1']) {
+      const res = await app.inject({ url: `/admin/claims?q=${encodeURIComponent(q)}`, headers: auth });
+      expect(res.statusCode, q).toBe(200);
+      expect(res.body, q).toContain('<h1>Claim MHD 4471</h1>');
+    }
   });
 });
 

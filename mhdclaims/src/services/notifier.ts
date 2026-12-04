@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 import type { ContactIdentity } from '../adapters/highlevel/types.js';
-import type { Claim, TemplateKey, TemplateVars } from '../domain/types.js';
-import { html, type Html } from '../web/html.js';
-import { cleanName, firstNameOf, formatUtc, onceFor } from './claim-fields.js';
+import { STATUS_KEYS, type Claim, type StatusKey, type TemplateKey, type TemplateVars } from '../domain/types.js';
+import { html, raw, type Html } from '../web/html.js';
+import { businessDate, cleanName, firstNameOf, formatUtc, onceFor } from './claim-fields.js';
 import type { CoreContext, Notifier, NotifyResult, Services } from './contracts.js';
 import { renderEmailHtml, renderEmailText, type EmailButton } from './email-html.js';
 import { PermanentJobError } from './jobs.js';
@@ -18,6 +18,22 @@ import { EMAIL_ONLY_TEMPLATE_KEYS, NO_CLAIM_LINK_TEMPLATE_KEYS } from './templat
 // upsert for one claim must never rewrite the email of another claim's contact.
 
 export const CLAIMANT_TAG = 'hdc-claimant';
+
+// Sent even while the item's No contact box is ticked: the sign-in code is only
+// ever asked for on the claim page, by someone who already has its private link.
+const NO_CONTACT_ALLOWED: ReadonlySet<TemplateKey> = new Set<TemplateKey>(['login_code']);
+
+// What each event message is, for the note when one is held back.
+const HELD_NAMES: Record<Exclude<TemplateKey, StatusKey>, string> = {
+  confirmation: 'the new claim confirmation',
+  new_message: 'a message from the team',
+  login_code: 'a sign-in code',
+  claim_links: 'the claim link email',
+  status_reply: 'the reply to their STATUS text',
+  invitation: 'the invitation',
+  no_response_reminder: 'the reminder that we still need their reply',
+  closed_no_response: 'the "closed for no reply" message',
+};
 
 // HighLevel has no contact for the claim that reaches only the claim's own email
 // (for a claim without one: no email at all). Nothing was sent and the team has
@@ -63,10 +79,13 @@ export function createNotifier(ctx: CoreContext, services: Services): Notifier {
 
   const smsAllowed = (c: Claim): boolean => config.SMS_ENABLED && c.smsOptIn && !c.smsOptedOut && !!c.phone?.trim();
 
-  // The caller's copy may predate a STOP reply or an earlier attempt's contact upsert.
+  // The caller's copy may predate a STOP reply, an earlier attempt's contact
+  // upsert or the No contact box being ticked.
   const current = (claim: Claim): Claim => {
     const fresh = repo.getClaim(claim.itemId);
-    return fresh ? { ...claim, smsOptedOut: fresh.smsOptedOut, highlevelContactId: fresh.highlevelContactId } : claim;
+    return fresh
+      ? { ...claim, smsOptedOut: fresh.smsOptedOut, highlevelContactId: fresh.highlevelContactId, noContact: fresh.noContact }
+      : claim;
   };
 
   const numbers = (claims: Claim[]): string => [...new Set(claims.map((o) => o.claimNumber))].join(', ');
@@ -237,7 +256,8 @@ export function createNotifier(ctx: CoreContext, services: Services): Notifier {
   async function sendSms(claim: Claim, text: string): Promise<boolean> {
     const c = current(claim);
     const message = text.trim();
-    if (!message || !smsAllowed(c)) return false;
+    // No contact: the caller (the STATUS reply) tells the team.
+    if (!message || !smsAllowed(c) || c.noContact) return false;
     const contact = await contactFor(c, true);
     if (!smsFits(c, contact)) {
       log.warn({ itemId: c.itemId, channel: 'sms' }, 'claimant SMS not sent: the HighLevel contact has another phone');
@@ -246,6 +266,24 @@ export function createNotifier(ctx: CoreContext, services: Services): Notifier {
     await highlevel.sendSms({ contactId: contact.id, message });
     log.info({ itemId: c.itemId, channel: 'sms' }, 'claimant SMS sent');
     return true;
+  }
+
+  // What a held-back message was, for the team's note.
+  const heldWhat = (c: Claim, key: TemplateKey): Html => {
+    if (STATUS_KEYS.includes(key as StatusKey)) return html`the "${services.templates.vars(c).statusLabel}" status message`;
+    return raw(HELD_NAMES[key as Exclude<TemplateKey, StatusKey>]);
+  };
+
+  // While the item's No contact box is ticked nothing automated reaches the
+  // claimant: the message is dropped (never sent later, so unticking the box
+  // doesn't send a backlog) and the team is told on the item, once per event.
+  async function holdForNoContact(c: Claim, key: TemplateKey, eventKey: string | undefined): Promise<NotifyResult> {
+    const noteKey = `no-contact:${eventKey ?? `${c.itemId}:${key}:${businessDate(new Date().toISOString())}`}`;
+    await onceFor(ctx, noteKey, (once) =>
+      monday.createUpdate(c.itemId, html`<p>Not sent to the claimant: No contact is ticked. Held back: ${heldWhat(c, key)}.</p>`.value, once),
+    );
+    log.info({ itemId: c.itemId, key }, 'claimant not notified: No contact is ticked');
+    return { emailSent: false, smsSent: false };
   }
 
   // emailSent / smsSent report whether the claimant has that channel's message
@@ -257,6 +295,7 @@ export function createNotifier(ctx: CoreContext, services: Services): Notifier {
     opts: { eventKey?: string } = {},
   ): Promise<NotifyResult> {
     const c = current(claim);
+    if (c.noContact && !NO_CONTACT_ALLOWED.has(key)) return holdForNoContact(c, key, opts.eventKey);
     const t = services.templates.get(key);
     const emailKey = opts.eventKey ? `sent:${opts.eventKey}:email` : null;
     const smsKey = opts.eventKey ? `sent:${opts.eventKey}:sms` : null;

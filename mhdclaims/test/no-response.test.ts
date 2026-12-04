@@ -1,6 +1,7 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { AppConfig } from '../src/config.js';
 import { JOB } from '../src/services/contracts.js';
+import { businessDate, businessDayEnd } from '../src/services/claim-fields.js';
 import { formatDate } from '../src/services/templates.js';
 import { hashPassword } from '../src/web/admin-auth.js';
 import { buildApp } from '../src/web/app.js';
@@ -29,10 +30,16 @@ async function setStatus(env: TestEnv, itemId: string, label: string) {
 
 // Moves the clock on and runs what has come due, as the worker would.
 async function after(env: TestEnv, ms: number) {
+  await at(env, Date.now() + ms);
+}
+async function at(env: TestEnv, time: number) {
   vi.useFakeTimers({ toFake: ['Date'] });
-  vi.setSystemTime(Date.now() + ms);
+  vi.setSystemTime(time);
   await env.ctx.jobs.drain();
 }
+// From the reminder to past the end of the day it names (a day can be 25 hours
+// long when the clocks go back): the close has run.
+const PAST_CLOSE = 8 * DAY + 2 * 60 * 60_000;
 
 // A claim taken in, then set to "More info needed".
 async function waiting(config: Partial<AppConfig> = {}) {
@@ -75,12 +82,19 @@ describe('no reply after "more info needed"', () => {
     ]);
     expect(env.highlevel.sms[0]!.message).not.toMatch(/\$/);
     expect(updatesOn(env, itemId)).toContain(
-      `No reply from the claimant since more information was asked for, so they've been sent a reminder. The claim will be closed automatically on ${closeDate} if they still don't reply. Change the status to stop this.`,
+      `No reply from the claimant since more information was asked for, so they've been sent a reminder. The claim will be closed automatically at the end of ${closeDate} (New York time) if they still don't reply. Change the status to stop this.`,
     );
     expect(statusOnBoard(env, itemId)).toBe('More info needed');
 
-    // A week later: closed on the board, with a note for the team.
-    await after(env, 7 * DAY);
+    // Closed once the date they were given is over in New York, not before.
+    const close = env.ctx.jobs.list().find((j) => j.type === JOB.noResponseClose)!;
+    const closeDay = new Date(Date.parse(reminded.noResponseRemindedAt!) + 7 * DAY).toISOString();
+    expect(Date.parse(close.run_at)).toBe(businessDayEnd(closeDay));
+    expect(formatDate(new Date(Date.parse(close.run_at) - 1).toISOString())).toBe(closeDate);
+    expect(businessDate(close.run_at)).not.toBe(businessDate(closeDay));
+    await at(env, Date.parse(close.run_at) - 60_000);
+    expect(statusOnBoard(env, itemId)).toBe('More info needed');
+    await at(env, Date.parse(close.run_at) + 1000);
     expect(statusOnBoard(env, itemId)).toBe('Closed');
     expect(env.ctx.repo.getClaim(itemId)!.closedForNoResponseAt).not.toBeNull();
     expect(updatesOn(env, itemId)).toContain('Closed automatically: no reply from the claimant within 14 days.');
@@ -100,7 +114,7 @@ describe('no reply after "more info needed"', () => {
   it('shows the closed-for-no-reply text on the claim page, until the team reopens the claim', async () => {
     const { env, itemId } = await waiting();
     await after(env, 7 * DAY + 60_000);
-    await after(env, 7 * DAY);
+    await after(env, PAST_CLOSE);
     await env.ctx.services.status.handleStatusChanged(itemId, 'Closed', `evt-${++trigger}`);
 
     vi.useRealTimers();
@@ -180,7 +194,7 @@ describe('no reply after "more info needed"', () => {
     const { env, itemId } = await waiting();
     await after(env, 7 * DAY + 60_000);
     env.ctx.services.messaging.postFromPortal(env.ctx.repo.getClaim(itemId)!, 'Sorry, here it is');
-    await after(env, 7 * DAY);
+    await after(env, PAST_CLOSE);
     expect(statusOnBoard(env, itemId)).toBe('More info needed');
     expect(env.ctx.repo.getClaim(itemId)!.closedForNoResponseAt).toBeNull();
     expect(updatesOn(env, itemId).some((u) => u.startsWith('Closed automatically'))).toBe(false);
@@ -220,18 +234,172 @@ describe('no reply after "more info needed"', () => {
     await env.ctx.services.intake.handleItemCreated(item.id);
     await setStatus(env, item.id, 'More info needed');
     await after(env, 7 * DAY + 60_000);
-    await after(env, 7 * DAY);
+    await after(env, PAST_CLOSE);
     expect(statusOnBoard(env, item.id)).toBe('More info needed');
     expect(updatesOn(env, item.id)).toContain('No reply from the claimant after the reminder, but no board status is set up as "closed", so the claim was left open.');
   });
 
   it('uses the configured number of days', async () => {
-    const { env } = await waiting({ NO_RESPONSE_REMINDER_DAYS: 3, NO_RESPONSE_CLOSE_DAYS: 2 });
+    const { env, itemId } = await waiting({ NO_RESPONSE_REMINDER_DAYS: 3, NO_RESPONSE_CLOSE_DAYS: 2 });
     await after(env, 3 * DAY + 60_000);
     expect(subjects(env)).toEqual(['Claim HDC-000001: we still need your reply']);
     const close = env.ctx.jobs.list().find((j) => j.type === JOB.noResponseClose)!;
-    expect(Date.parse(close.run_at) - Date.now()).toBeLessThanOrEqual(2 * DAY);
-    expect(Date.parse(close.run_at) - Date.now()).toBeGreaterThan(2 * DAY - 60_000);
+    const remindedAt = Date.parse(env.ctx.repo.getClaim(itemId)!.noResponseRemindedAt!);
+    expect(Date.parse(close.run_at)).toBe(businessDayEnd(new Date(remindedAt + 2 * DAY).toISOString()));
+    expect(Date.parse(close.run_at) - remindedAt).toBeGreaterThan(2 * DAY);
+    expect(Date.parse(close.run_at) - remindedAt).toBeLessThanOrEqual(3 * DAY);
+  });
+
+  it('gives the claimant the whole of the date the reminder names: a reply late that evening is in time', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.parse('2026-11-23T15:00:00Z')); // 10 a.m. in New York
+    const { env, itemId } = await waiting();
+    await after(env, 7 * DAY + 60_000); // reminded on Nov 30, 10:01 a.m.: "by December 7, 2026"
+    expect(env.highlevel.emails[0]!.text).toContain('by December 7, 2026');
+    // 11 p.m. on December 7 in New York (04:00 UTC on the 8th).
+    await at(env, Date.parse('2026-12-08T04:00:00Z'));
+    expect(statusOnBoard(env, itemId)).toBe('More info needed');
+    env.ctx.services.messaging.postFromPortal(env.ctx.repo.getClaim(itemId)!, 'Sorry, here are the photos');
+    await at(env, Date.parse('2026-12-08T05:00:01Z'));
+    expect(statusOnBoard(env, itemId)).toBe('More info needed');
+    expect(env.ctx.repo.getClaim(itemId)!.closedForNoResponseAt).toBeNull();
+  });
+
+  it('does not close when the claimant replies while the board is being read', async () => {
+    const { env, itemId } = await waiting();
+    await after(env, 7 * DAY + 60_000);
+    const getItem = env.monday.getItem.bind(env.monday);
+    vi.spyOn(env.monday, 'getItem').mockImplementation(async (id, columns) => {
+      const item = await getItem(id, columns);
+      // The claimant writes on the claim page while the close job waits for Monday.
+      if (columns?.length === 1 && columns[0] === env.board.columns.status && !env.ctx.repo.getClaim(itemId)!.lastClaimantActivityAt) {
+        env.ctx.services.messaging.postFromPortal(env.ctx.repo.getClaim(itemId)!, 'Here it is');
+      }
+      return item;
+    });
+    await after(env, PAST_CLOSE);
+    expect(env.monday.getItem).toHaveBeenCalled();
+    expect(statusOnBoard(env, itemId)).toBe('More info needed');
+    expect(env.ctx.repo.getClaim(itemId)!.closedForNoResponseAt).toBeNull();
+    expect(updatesOn(env, itemId).some((u) => u.startsWith('Closed automatically'))).toBe(false);
+  });
+});
+
+describe('closed for no reply is a one-shot', () => {
+  // The integration closes the claim; Monday's status webhook for that label follows.
+  async function closedForNoReply() {
+    const { env, itemId } = await waiting();
+    await after(env, 7 * DAY + 60_000);
+    await after(env, PAST_CLOSE);
+    expect(statusOnBoard(env, itemId)).toBe('Closed');
+    await env.ctx.services.status.handleStatusChanged(itemId, 'Closed', `evt-${++trigger}`);
+    expect(subjects(env).at(-1)).toBe('Claim HDC-000001 has been closed');
+    env.highlevel.emails.length = 0;
+    return { env, itemId };
+  }
+
+  it('a later close by the team, after an internal label reopened the claim, sends the usual closed message', async () => {
+    const { env, itemId } = await closedForNoReply();
+    await setStatus(env, itemId, 'Waiting on carrier'); // internal: the team chases the carrier
+    expect(env.ctx.repo.getClaim(itemId)!.closedForNoResponseAt).toBeNull();
+    await setStatus(env, itemId, 'Closed'); // closed again, for another reason
+    expect(subjects(env)).toEqual(['Your claim HDC-000001 is now closed']);
+  });
+
+  it('a retry of the event that took it still sends its message; a second closed event is an ordinary close', async () => {
+    const { env, itemId } = await waiting();
+    await after(env, 7 * DAY + 60_000);
+    await after(env, PAST_CLOSE);
+    env.highlevel.emails.length = 0;
+    const first = `evt-${++trigger}`;
+    env.highlevel.failNext = 1; // the send fails; the job is retried
+    await expect(env.ctx.services.status.handleStatusChanged(itemId, 'Closed', first)).rejects.toThrow(/simulated failure/);
+    expect(subjects(env)).toEqual([]);
+    await env.ctx.services.status.handleStatusChanged(itemId, 'Closed', first);
+    expect(subjects(env)).toEqual(['Claim HDC-000001 has been closed']);
+    // The label set again later: the usual closed message, and the usual claim page text.
+    await setStatus(env, itemId, 'Closed');
+    expect(subjects(env)).toEqual(['Claim HDC-000001 has been closed', 'Your claim HDC-000001 is now closed']);
+    expect(env.ctx.repo.getClaim(itemId)!.closedForNoResponseAt).toBeNull();
+  });
+
+  it('is recorded only once the board shows the close', async () => {
+    const { env, itemId } = await waiting();
+    await after(env, 7 * DAY + 60_000);
+    // The board write fails: no mark. The team closes the claim themselves before the retry.
+    const changeColumnValues = env.monday.changeColumnValues.bind(env.monday);
+    vi.spyOn(env.monday, 'changeColumnValues').mockImplementationOnce(async () => {
+      throw new Error('Monday is down');
+    });
+    vi.mocked(env.monday.changeColumnValues).mockImplementation(changeColumnValues);
+    await after(env, PAST_CLOSE);
+    expect(env.ctx.repo.getClaim(itemId)!.closedForNoResponseAt).toBeNull();
+    const closeJob = () => env.ctx.jobs.list().find((j) => j.type === JOB.noResponseClose)!;
+    expect(closeJob()).toMatchObject({ status: 'pending', attempts: 1 });
+    await setStatus(env, itemId, 'Closed');
+    expect(subjects(env)).toEqual(['Claim HDC-000001: we still need your reply', 'Your claim HDC-000001 is now closed']);
+    // The close job's retry finds the status moved on and does nothing.
+    await after(env, DAY);
+    expect(closeJob().status).toBe('done');
+    expect(updatesOn(env, itemId).some((u) => u.startsWith('Closed automatically'))).toBe(false);
+    expect(subjects(env)).toHaveLength(2);
+  });
+});
+
+describe('turning the reminder or the closing off', () => {
+  it('NO_RESPONSE_REMINDER_DAYS=0 stops reminders and closes already queued', async () => {
+    const { env, itemId } = await waiting();
+    (env.ctx.config as { NO_RESPONSE_REMINDER_DAYS: number }).NO_RESPONSE_REMINDER_DAYS = 0;
+    await after(env, 7 * DAY + 60_000);
+    expect(subjects(env)).toEqual([]);
+
+    // A close queued before it was turned off.
+    const second = await waiting();
+    await after(second.env, 7 * DAY + 60_000);
+    expect(subjects(second.env)).toEqual(['Claim HDC-000001: we still need your reply']);
+    (second.env.ctx.config as { NO_RESPONSE_REMINDER_DAYS: number }).NO_RESPONSE_REMINDER_DAYS = 0;
+    await after(second.env, PAST_CLOSE);
+    expect(statusOnBoard(second.env, second.itemId)).toBe('More info needed');
+    expect(statusOnBoard(env, itemId)).toBe('More info needed');
+  });
+
+  it('NO_RESPONSE_CLOSE_DAYS=0 reminds without a closing date and never closes', async () => {
+    const { env, itemId } = await waiting({ NO_RESPONSE_CLOSE_DAYS: 0 });
+    await after(env, 7 * DAY + 60_000);
+    expect(subjects(env)).toEqual(['Claim HDC-000001: we still need your reply']);
+    const email = env.highlevel.emails[0]!.text;
+    expect(email).toContain('Please reply to this email, or add the information on your claim page, as soon as you can.');
+    expect(email).not.toMatch(/close|by\s*\./i);
+    expect(env.highlevel.sms[0]!.message).not.toMatch(/closed|by\s*[:,]/);
+    expect(updatesOn(env, itemId)).toContain(
+      "No reply from the claimant since more information was asked for, so they've been sent a reminder. The claim won't be closed automatically (NO_RESPONSE_CLOSE_DAYS is 0).",
+    );
+    expect(env.ctx.jobs.list().some((j) => j.type === JOB.noResponseClose)).toBe(false);
+    await after(env, 30 * DAY);
+    expect(statusOnBoard(env, itemId)).toBe('More info needed');
+
+    // A close queued while closing was still on does nothing now.
+    const queued = await waiting();
+    await after(queued.env, 7 * DAY + 60_000);
+    (queued.env.ctx.config as { NO_RESPONSE_CLOSE_DAYS: number }).NO_RESPONSE_CLOSE_DAYS = 0;
+    await after(queued.env, PAST_CLOSE);
+    expect(statusOnBoard(queued.env, queued.itemId)).toBe('More info needed');
+  });
+
+  it("NO_RESPONSE_CLOSE_DAYS=0: an edited reminder that gives the closing date isn't used", async () => {
+    const { env } = await waiting({ NO_RESPONSE_CLOSE_DAYS: 0 });
+    env.ctx.services.templates.save(
+      { key: 'no_response_reminder', emailSubject: 'Reply by {{closeDate}}', emailBody: 'Reply by {{closeDate}} {{portalUrl}}', sms: '', portalText: '' },
+      'test',
+    );
+    await after(env, 7 * DAY + 60_000);
+    expect(subjects(env)).toEqual(['Claim HDC-000001: we still need your reply']);
+    // One without it is.
+    env.ctx.services.templates.save({ key: 'no_response_reminder', emailSubject: 'Still waiting {{claimNumber}}', emailBody: 'Hi {{portalUrl}}', sms: '', portalText: '' }, 'test');
+    expect(env.ctx.services.templates.get('no_response_reminder').emailSubject).toBe('Still waiting {{claimNumber}}');
+    // Closing turned back on: that one can't be used (the claimant must be told the date).
+    (env.ctx.config as { NO_RESPONSE_CLOSE_DAYS: number }).NO_RESPONSE_CLOSE_DAYS = 7;
+    expect(env.ctx.services.templates.get('no_response_reminder').emailBody).toContain('by {{closeDate}}');
   });
 });
 
@@ -262,6 +430,15 @@ describe('the no-reply messages in the message editor', () => {
       const noDate = await post('no_response_reminder', { emailSubject: 'Reply please {{claimNumber}}', emailBody: 'Hi {{portalUrl}}', sms: '' });
       expect(noDate.statusCode).toBe(400);
       expect(noDate.body).toContain('The email body must include {{closeDate}}.');
+
+      // With closing off, the reminder can't give a date, so it needn't have one.
+      (env.ctx.config as { NO_RESPONSE_CLOSE_DAYS: number }).NO_RESPONSE_CLOSE_DAYS = 0;
+      const withoutDate = await post('no_response_reminder', { emailSubject: 'Reply please {{claimNumber}}', emailBody: 'Hi {{portalUrl}}', sms: '' });
+      expect(withoutDate.statusCode).toBe(303);
+      const off = await app.inject({ url: '/admin/templates', headers: auth });
+      expect(off.body).toContain('Claims aren&#39;t closed for no reply (NO_RESPONSE_CLOSE_DAYS is 0), so it gives no closing date');
+      expect(off.body).toContain('Not used: NO_RESPONSE_CLOSE_DAYS is 0, so claims are never closed for no reply.');
+      (env.ctx.config as { NO_RESPONSE_CLOSE_DAYS: number }).NO_RESPONSE_CLOSE_DAYS = 7;
 
       const page = await app.inject({ url: '/admin/templates/closed_no_response', headers: auth });
       expect(page.body).toContain('Claim page text');

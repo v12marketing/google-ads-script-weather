@@ -117,6 +117,15 @@ export interface IntakeService {
   // The claim was opened by the team (columns.source configured and the item
   // didn't come from the claim form): it gets the invitation, not the confirmation.
   openedByTeam(itemId: string): boolean;
+  // Opened by the team, and its claimant hasn't been sent the invitation yet:
+  // nothing else may be the first thing they get from us.
+  invitationPending(itemId: string): boolean;
+  // Called just before a status message or a "To claimant:" message goes to the
+  // claimant: if the invitation is still pending it is sent now (re-reading the
+  // item). True when the message may follow; false when the invitation couldn't
+  // go (No contact ticked, no email, a contact problem, the claim is closed,
+  // denied or paid: the team has been told), so the message must not go either.
+  inviteFirst(itemId: string): Promise<boolean>;
 }
 
 export interface StatusService {
@@ -205,17 +214,25 @@ export interface AuthService {
   // delivered (it is sent in the background; failures are logged), so response
   // time reveals nothing. In-process fakes have sent it by the time it resolves.
   sendClaimLinks(email: string): Promise<void>;
-  // "Manage your claim" by claim number: emails that claim's link to the claim's
-  // own email address. Same discipline as sendClaimLinks: the same answer and
-  // timing whether or not the number exists, limited per claim number.
+  // "Manage your claim" by claim number (or a claim's own HDC number after it
+  // took a retailer's): emails that claim's link to the claim's own email
+  // address. Same discipline as sendClaimLinks: the same answer and timing
+  // whether or not the number exists or anything is sent. Limited per claim
+  // number, for all requesters together, and to one email per claim per day.
+  // Neither lookup sends to a claim with No contact ticked, or to one the team
+  // opened whose invitation hasn't gone out (it must be their first contact).
   sendClaimLinkForNumber(claimNumber: string): Promise<void>;
 }
 
 export interface NoResponseService {
-  // Called by the status handler once the claim's status is cached: more info
-  // needed starts the wait (and queues the reminder); any other status ends a
-  // "closed for no reply" that no longer applies. Local only, once per eventKey.
-  statusChanged(claim: Claim, key: StatusKey, eventKey: string): Claim;
+  // Called by the status handler for every status event it acts on (key null:
+  // an internal label). More info needed starts the wait (and queues the
+  // reminder), unless No contact is ticked. The integration's own close for no
+  // reply is a one-shot: the first status event after it takes it, and
+  // closedForNoResponse says whether this event is that close (send
+  // closed_no_response, not closed); any other event, internal labels included,
+  // ends it. The same event (a retry) always gets the same answer. Local only.
+  statusChanged(claim: Claim, key: StatusKey | null, eventKey: string): { claim: Claim; closedForNoResponse: boolean };
   // Job bodies. Each does nothing unless the claim is still waiting on the same
   // "more info needed" (awaitingSince) with no reply from the claimant since.
   handleReminderDue(p: { itemId: string; awaitingSince: string }): Promise<void>;

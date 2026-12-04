@@ -17,6 +17,9 @@ export type StatusKey = (typeof STATUS_KEYS)[number];
 export interface Claim {
   itemId: string;
   claimNumber: string;
+  // The claim's own sequence number: its HDC number is formatClaimNumber(seq),
+  // which still finds it after it has taken a retailer's number.
+  seq: number;
   claimantName: string;
   firstName: string;
   email: string | null;
@@ -64,6 +67,9 @@ export interface Claim {
   closedForNoResponseAt: string | null;
   // When the claimant accepted the terms on the claim page.
   termsAcceptedAt: string | null;
+  // The item's No contact box (columns.noContact; false when not configured):
+  // while ticked, nothing automated reaches the claimant.
+  noContact: boolean;
   receivedAt: string; // ISO timestamp
   updatedAt: string;
 }

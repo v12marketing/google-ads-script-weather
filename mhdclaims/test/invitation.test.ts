@@ -146,6 +146,82 @@ describe('claims the team opens', () => {
   });
 });
 
+describe('the invitation comes first', () => {
+  let trigger = 0;
+  async function setStatus(env: TestEnv, itemId: string, label: string) {
+    env.monday.setText(itemId, env.board.columns.status, label, 'status');
+    await env.ctx.services.status.handleStatusChanged(itemId, label, `inv-${++trigger}`);
+  }
+  const subjects = (env: TestEnv) => env.highlevel.emails.map((e) => e.subject);
+
+  it('a status set before the invitation is due sends the invitation at once, then the status message', async () => {
+    const env = makeTestEnv({ columns: COLUMNS });
+    const item = await teamOpened(env, { source: 'Phone' });
+    await setStatus(env, item.id, 'More info needed');
+    expect(subjects(env)).toEqual(['Your delivery damage claim HDC-000001', 'We need a little more information for claim HDC-000001']);
+    // The invitation's own job finds it sent.
+    await later(env);
+    expect(env.highlevel.emails).toHaveLength(2);
+  });
+
+  it('so does a "To claimant:" message', async () => {
+    const env = makeTestEnv({ columns: COLUMNS });
+    const item = await teamOpened(env, { source: 'Phone' });
+    const u = env.monday.addTeamUpdate(item.id, 'To claimant: please send photos of the damage');
+    await env.ctx.services.messaging.handleMondayUpdate({ kind: 'update_created', boardId: env.board.claimsBoardId, itemId: item.id, updateId: u.id, textBody: u.textBody, creatorId: '111', triggerUuid: null });
+    expect(subjects(env)).toEqual(['Your delivery damage claim HDC-000001', 'New message about your claim HDC-000001']);
+  });
+
+  it('and when it cannot go (no email), neither does the message: the team is told', async () => {
+    const env = makeTestEnv({ columns: COLUMNS });
+    const c = env.board.columns;
+    const item = env.monday.addItem(env.board.claimsBoardId, 'Walk In', {
+      [c.phone]: { type: 'phone', text: '+16035550100' },
+      [c.smsOptIn]: { type: 'checkbox', text: 'v', value: '{"checked":"true"}' },
+      [c.status]: { type: 'status', text: 'New' },
+    });
+    await env.ctx.services.intake.handleItemCreated(item.id);
+    await setStatus(env, item.id, 'Under review');
+    // Not even a text: the invitation, by email, has to come first.
+    expect(env.highlevel.emails).toHaveLength(0);
+    expect(env.highlevel.sms).toHaveLength(0);
+    expect(updatesOn(env, item.id)).toEqual([
+      "No email on this claim, so the claimant wasn't sent an invitation. Add their email address to send it.",
+      'Not sent to the claimant: their invitation hasn\'t gone out yet (see the note on this item), and it must be the first thing they get from us. Held back: the "Under review" status message. If they should still get it, set the status again once the invitation has gone out.',
+    ]);
+  });
+
+  it('is not sent to a claim closed, denied or paid before it went out, not even when No contact is unticked', async () => {
+    for (const label of ['Closed', 'Denied', 'Payment sent']) {
+      const env = makeTestEnv({ columns: COLUMNS });
+      const item = await teamOpened(env, { source: 'Phone' });
+      env.monday.mustItem(item.id).columnValues.checkbox_no_contact = { id: 'checkbox_no_contact', type: 'checkbox', text: 'v', value: '{"checked":"true"}' };
+      await later(env);
+      await setStatus(env, item.id, label);
+      env.monday.mustItem(item.id).columnValues.checkbox_no_contact = { id: 'checkbox_no_contact', type: 'checkbox', text: '', value: null };
+      await env.ctx.services.intake.refreshClaim(item.id);
+      expect(env.highlevel.emails, label).toHaveLength(0);
+      expect(updatesOn(env, item.id), label).toContain(
+        `The claim's status is "${label}", so the claimant wasn't sent an invitation (nothing has been sent to them about this claim). If it is reopened, the invitation goes out before anything else.`,
+      );
+      vi.useRealTimers();
+    }
+  });
+
+  it('is not sent when it comes due on a closed claim, nor is the closed message; a reopened claim gets it first', async () => {
+    const env = makeTestEnv({ columns: COLUMNS });
+    const item = await teamOpened(env, { source: 'Phone' });
+    await setStatus(env, item.id, 'Closed');
+    await later(env);
+    await env.ctx.services.intake.refreshClaim(item.id);
+    expect(env.highlevel.emails).toHaveLength(0);
+    expect(env.ctx.services.intake.invitationPending(item.id)).toBe(true);
+    // Reopened: the invitation, then the status message.
+    await setStatus(env, item.id, 'Under review');
+    expect(subjects(env)).toEqual(['Your delivery damage claim HDC-000001', 'Your claim HDC-000001 is being reviewed']);
+  });
+});
+
 describe('the invitation in the message editor', () => {
   let passwordHash = '';
   beforeAll(async () => {

@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto';
 import type { HighLevelEvent } from '../adapters/highlevel/types.js';
 import type { MondayEvent } from '../adapters/monday/types.js';
-import { claimNumberIndex } from '../domain/claim-number.js';
+import { claimNumberIndex, formatClaimNumber } from '../domain/claim-number.js';
 import type { Claim, ClaimMessage, MessageChannel } from '../domain/types.js';
-import { html, textToHtml } from '../web/html.js';
-import { idempotencyKeyFor, onceFor } from './claim-fields.js';
+import { html, textToHtml, type Html } from '../web/html.js';
+import { businessDate, idempotencyKeyFor, onceFor } from './claim-fields.js';
 import { JOB, type CoreContext, type MessagingService, type Services } from './contracts.js';
 import { stripEmailReply } from './email-reply.js';
 import { ClaimantInputError } from './errors.js';
@@ -55,12 +55,15 @@ const keywordOf = (body: string): string => body.trim().replace(/[.!?]+$/, '').t
 const isOpen = (c: Claim): boolean => c.statusKey !== 'closed' && c.statusKey !== 'denied';
 
 // The claim whose number appears first in the text (ours, HDC-000123, or a
-// retailer's), or null.
+// retailer's), or null. A claim that took a retailer's number is still found by
+// its own HDC number, which the claimant's first emails gave (and its replies quote).
 function firstNamedClaim(claims: Claim[], text: string | null | undefined): Claim | null {
   let best: { claim: Claim; at: number } | null = null;
   for (const claim of claims) {
-    const at = claimNumberIndex(text, claim.claimNumber);
-    if (at >= 0 && (!best || at < best.at)) best = { claim, at };
+    for (const n of new Set([claim.claimNumber, formatClaimNumber(claim.seq)])) {
+      const at = claimNumberIndex(text, n);
+      if (at >= 0 && (!best || at < best.at)) best = { claim, at };
+    }
   }
   return best?.claim ?? null;
 }
@@ -169,6 +172,17 @@ export function createMessagingService(ctx: CoreContext, services: Services): Me
     return claim;
   }
 
+  // A "To claimant:" message that can't go: not stored (so not on the claim page
+  // either) and never sent later; the team is told on the item, once.
+  async function holdTeamMessage(claim: Claim, updateId: string, body: string, why: Html): Promise<void> {
+    const start = body.replace(/\s+/g, ' ').trim();
+    const quote = start.length > 120 ? `${start.slice(0, 117)}...` : start;
+    await onceFor(ctx, `msg:${updateId}:held`, (once) =>
+      monday.createUpdate(claim.itemId, html`<p>Not sent to the claimant: ${why} Held back: the message "${quote}".</p>`.value, once),
+    );
+    log.info({ itemId: claim.itemId, updateId }, 'messaging: team message held back, not sent to the claimant');
+  }
+
   async function handleMondayUpdate(event: Extract<MondayEvent, { kind: 'update_created' }>): Promise<void> {
     const { itemId, updateId } = event;
     const prior = repo.getMessageByMondayUpdateId(updateId);
@@ -198,6 +212,20 @@ export function createMessagingService(ctx: CoreContext, services: Services): Me
 
     const claim = await claimForUpdate(event);
     if (!claim) return;
+    // Held back once is held back for good: a redelivery after No contact is
+    // unticked doesn't send it.
+    const heldKey = `msg:${updateId}:held`;
+    if (repo.isEventProcessed(heldKey)) return;
+    if (claim.noContact) return holdTeamMessage(claim, updateId, body, html`No contact is ticked. Untick it and post the message again to send it.`);
+    // A claim the team opened hears from us first by its invitation.
+    if (!(await services.intake.inviteFirst(itemId))) {
+      return holdTeamMessage(
+        claim,
+        updateId,
+        body,
+        html`their invitation hasn't gone out yet (see the note on this item), and it must be the first thing they get from us. Post the message again once it has.`,
+      );
+    }
     const m = repo.addMessage({ itemId, direction: 'to_claimant', channel: 'monday', body, mondayUpdateId: updateId });
     if (!m) return;
     log.info({ itemId, updateId, messageId: m.id }, 'messaging: team message for the claimant');
@@ -244,6 +272,17 @@ export function createMessagingService(ctx: CoreContext, services: Services): Me
   // only if that claim may be texted.
   async function replyWithStatus(claims: Claim[], messageId: string | null): Promise<void> {
     for (const claim of claims) {
+      if (claim.noContact) {
+        // Nothing automated goes to them, not even this; the team hears they asked.
+        await onceFor(ctx, `inbound:${messageId ?? `${claim.itemId}:${businessDate(new Date().toISOString())}`}:status:${claim.itemId}:held`, (once) =>
+          monday.createUpdate(
+            claim.itemId,
+            html`<p>Not sent to the claimant: No contact is ticked. Held back: the reply to their STATUS text, which asked for this claim's status.</p>`.value,
+            once,
+          ),
+        );
+        continue;
+      }
       const send = async () => {
         const t = services.templates.get('status_reply');
         // Amounts and payment links never go by SMS.

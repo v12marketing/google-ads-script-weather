@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { NewClaim } from '../src/db/repo.js';
-import { maskEmail } from '../src/services/auth.js';
-import { makeTestEnv, type TestEnv } from './helpers.js';
+import { NUMBER_LOOKUPS_PER_HOUR, maskEmail } from '../src/services/auth.js';
+import { addClaimItem, makeTestEnv, type TestEnv } from './helpers.js';
 
 let nextItem = 5000;
 
@@ -352,22 +352,101 @@ describe('auth.sendClaimLinkForNumber', () => {
 
   it('silently limits each claim number to 3 requests an hour, known or not, storing no number', async () => {
     const env = makeTestEnv();
+    makeClaim(env);
+    const { auth } = env.ctx.services;
+    for (const n of ['HDC-999999', 'HDC-999999', 'HDC-999999', 'hdc-999999', 'HDC-999999']) await auth.sendClaimLinkForNumber(n);
+    const rows = env.ctx.db.prepare("SELECT * FROM auth_rate_events WHERE kind = 'claim_link_number'").all();
+    expect(rows).toHaveLength(3);
+    expect(JSON.stringify(env.ctx.db.prepare('SELECT * FROM auth_rate_events').all())).not.toContain('HDC-');
+  });
+
+  it('emails a claim its link at most once a day however often its number is asked for, and again the next day', async () => {
+    // 10 a.m. in New York, so the day doesn't end during the test.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.parse('2026-12-01T15:00:00Z'));
+    const env = makeTestEnv();
     const claim = makeClaim(env);
     const { auth } = env.ctx.services;
-    for (let i = 0; i < 5; i++) await auth.sendClaimLinkForNumber(claim.claimNumber);
-    await new Promise((r) => setTimeout(r, 20));
-    expect(env.highlevel.emails).toHaveLength(3);
-    // Spelling doesn't get round it.
-    await auth.sendClaimLinkForNumber(claim.claimNumber.toLowerCase());
-    await new Promise((r) => setTimeout(r, 20));
-    expect(env.highlevel.emails).toHaveLength(3);
+    try {
+      for (let i = 0; i < 3; i++) await auth.sendClaimLinkForNumber(claim.claimNumber);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(env.highlevel.emails).toHaveLength(1);
+      // Past the hourly limit, still none.
+      vi.setSystemTime(Date.now() + 2 * 60 * 60_000);
+      await auth.sendClaimLinkForNumber(claim.claimNumber);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(env.highlevel.emails).toHaveLength(1);
+      // The email lookup keeps its own allowance.
+      await auth.sendClaimLinks('jane@example.com');
+      await vi.waitFor(() => expect(env.highlevel.emails).toHaveLength(2));
+      // The next day (New York date): one more.
+      vi.setSystemTime(Date.now() + 24 * 60 * 60_000);
+      await auth.sendClaimLinkForNumber(claim.claimNumber);
+      await vi.waitFor(() => expect(env.highlevel.emails).toHaveLength(3));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
-    for (let i = 0; i < 4; i++) await auth.sendClaimLinkForNumber('HDC-999999');
-    const rows = env.ctx.db.prepare("SELECT * FROM auth_rate_events WHERE kind = 'claim_link_number'").all();
-    expect(rows).toHaveLength(6);
-    expect(JSON.stringify(rows)).not.toContain('HDC-');
-    // The email lookup keeps its own allowance.
-    await auth.sendClaimLinks('jane@example.com');
-    await vi.waitFor(() => expect(env.highlevel.emails).toHaveLength(4));
+  it('lets the claimant ask again the same day when the email failed', async () => {
+    const env = makeTestEnv();
+    const claim = makeClaim(env);
+    env.highlevel.failNext = 1;
+    await env.ctx.services.auth.sendClaimLinkForNumber(claim.claimNumber);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(env.highlevel.emails).toHaveLength(0);
+    await env.ctx.services.auth.sendClaimLinkForNumber(claim.claimNumber);
+    await vi.waitFor(() => expect(env.highlevel.emails).toHaveLength(1));
+  });
+
+  it(`takes at most ${NUMBER_LOOKUPS_PER_HOUR} number lookups an hour from everyone together`, async () => {
+    const env = makeTestEnv();
+    const { auth } = env.ctx.services;
+    for (let i = 0; i < NUMBER_LOOKUPS_PER_HOUR; i++) await auth.sendClaimLinkForNumber(`MHD-${1000 + i}`);
+    // Every one counted, known or not; a real claim's number is now refused too.
+    const claim = makeClaim(env);
+    await auth.sendClaimLinkForNumber(claim.claimNumber);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(env.highlevel.emails).toHaveLength(0);
+    // An hour later it works again.
+    try {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(Date.now() + 61 * 60_000);
+      await auth.sendClaimLinkForNumber(claim.claimNumber);
+      await vi.waitFor(() => expect(env.highlevel.emails).toHaveLength(1));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("never reaches a claimant the team isn't in touch with yet: No contact ticked, or a claim the team opened before its invitation", async () => {
+    const env = makeTestEnv({ columns: ['source', 'noContact'] });
+    const item = addClaimItem(env, { source: 'Phone' });
+    await env.ctx.services.intake.handleItemCreated(item.id);
+    const opened = env.ctx.repo.getClaim(item.id)!;
+    expect(env.ctx.services.intake.invitationPending(item.id)).toBe(true);
+    const ticked = makeClaim(env, { email: 'sam@example.com', phone: '+16035550111', claimNumber: 'MHD-77' });
+    env.ctx.repo.updateClaim(ticked.itemId, { noContact: true });
+    const { auth } = env.ctx.services;
+    // The same answer, and the same timing, whatever happens behind it.
+    await expect(auth.sendClaimLinkForNumber(opened.claimNumber)).resolves.toBeUndefined();
+    await expect(auth.sendClaimLinkForNumber('MHD-77')).resolves.toBeUndefined();
+    await expect(auth.sendClaimLinks('jane@example.com')).resolves.toBeUndefined();
+    await expect(auth.sendClaimLinks('sam@example.com')).resolves.toBeUndefined();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(env.highlevel.emails).toHaveLength(0);
+    expect(env.monday.callsTo('createUpdate')).toEqual([]);
+
+    // Once invited, the lookups work for that claim.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(Date.now() + 11 * 60_000);
+      await env.ctx.jobs.drain();
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(env.highlevel.emails.map((e) => e.subject)).toEqual(['Your delivery damage claim HDC-000001']);
+    await auth.sendClaimLinkForNumber(opened.claimNumber);
+    await vi.waitFor(() => expect(env.highlevel.emails).toHaveLength(2));
   });
 });

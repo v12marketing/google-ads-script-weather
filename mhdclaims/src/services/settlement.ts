@@ -128,6 +128,15 @@ export function createSettlementService(ctx: CoreContext, services: Services): S
 
   async function sendSettlement(input: Claim): Promise<void> {
     const itemId = input.itemId;
+    if ((repo.getClaim(itemId) ?? input).noContact) {
+      // HighLevel emails the document to the claimant: nothing automated goes
+      // to them while the box is ticked, and it isn't sent later by itself.
+      await post(
+        itemId,
+        html`<p>Not sent to the claimant: No contact is ticked. Held back: the settlement document (and the settlement offer message). Untick No contact and set the status to ${offeredLabel} again to send it.</p>`,
+      );
+      return;
+    }
     const item = await monday.getItem(itemId, [cols.settlementAmount]);
     if (!item) {
       log.warn({ itemId }, 'settlement: item not found');

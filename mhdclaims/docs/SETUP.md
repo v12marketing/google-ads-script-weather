@@ -223,7 +223,7 @@ Create these columns (titles are up to you; the **type** matters):
 | Column | Type | `board.json` key | Notes |
 | --- | --- | --- | --- |
 | Item name | (built in) | | Claimant's full name, from the form. First word is used as first name. |
-| Claim number | Text | `columns.claimNumber` | The integration writes our number (`HDC-000123`). To use the retailer's own claim number instead, type it here, before or after the item is created: the claim takes it if it is 2 to 40 letters, numbers, spaces or `- _ / . #` (a number starting `HDC` must be exactly one of ours) and no other claim has it (an update on the item confirms it). Capitals and extra spaces don't matter. Otherwise, or if you clear it, our number is put back and an update says why. Emails sent after the change use the new number; a payment form link sent before it no longer verifies (the claim page always has the current one). |
+| Claim number | Text | `columns.claimNumber` | The integration writes our number (`HDC-000123`). To use the retailer's own claim number instead, type it here, before or after the item is created: the claim takes it if it is 2 to 40 letters, numbers, spaces or `- _ / . #` with at least one number in it (so "N/A", "TBD" or "PENDING" are refused), doesn't look like a web address (`EVIL.COM/LOGIN`, `www.`...; a plain `/` as in `BOB/12345` is fine), and no other claim has it (an update on the item confirms it). Capitals and extra spaces don't matter. A number starting `HDC` must be exactly one of ours: after the item is created, only the claim's own (to go back to it from a retailer's), so a typo can't use up our numbers. Otherwise, or if you clear it, our number is put back and an update says why. Once the settlement document has gone out, the number can't change any more (it is on the document and the payment form link): it is put back with an update saying so. Emails sent after a change use the new number; the claimant's old `HDC-` number still finds the claim ("Manage your claim", email replies, the admin search). If you type a number while the integration is writing ours back, yours is kept and taken up a moment later. |
 | Status | Status | `columns.status` | Labels below. |
 | Email | Email | `columns.email` | |
 | Phone | Phone | `columns.phone` | |
@@ -248,8 +248,8 @@ checks the type of each one that is configured.
 | Estimates | Files | `columns.estimates` | Repair estimates. **The claimant sees it**: the team's estimates and the ones the claimant adds on the claim page (which asks "What are you adding?") are listed together under Estimates. |
 | Adjuster | People | `columns.adjuster` | Who is notified when the claimant writes in or uploads. Empty: the people in `notifyUserIds` are. |
 | Reply flag | Status | `columns.replyFlag` | Set to `replyFlagLabel` (default **New reply**) whenever the claimant writes in or uploads. Create that label on the column; the team clears it. |
-| Source | Text | `columns.source` | Where the claim came from. Items whose Source is `claimForm.sourceValue` (default **Claim form**, any capitals) came from the claim form and get its confirmation; every other new item was opened by the team and gets the **invitation** email instead (section 5.4). Without this column every new item gets the confirmation. |
-| No contact | Checkbox | `columns.noContact` | While ticked, the invitation is not sent (an update on the item says so). Untick it to send it. |
+| Source | Text | `columns.source` | Where the claim came from. Items whose Source is `claimForm.sourceValue` (default **Claim form**, any capitals) came from the claim form and get its confirmation; every other new item was opened by the team and gets the **invitation** email instead (section 5.4). The invitation is always the first thing such a claimant gets: a status change or `To claimant:` update before it is due sends the invitation straight away, then the message; if the invitation can't go (no email, No contact), the message is held back too, with an update saying so. A claim closed, denied or set to Payment sent before its invitation went out gets no invitation (an update says so) unless it is reopened. "Manage your claim" doesn't send links for these claims until the invitation has gone out. Without this column every new item gets the confirmation. |
+| No contact | Checkbox | `columns.noContact` | While ticked, **nothing automated reaches the claimant**: no confirmation or invitation, status messages, `To claimant:` messages, no-reply reminder or close, settlement document, answer to a STATUS text, or link from "Manage your claim". The only exception is a sign-in code the claimant asks for on their claim page (which needs the private link). Each message held back gets one update on the item saying what it was. Unticking it sends only the invitation, if it is still due; nothing held back is sent later (post a message, or set the status, again to send it). |
 | Terms accepted | Date | `columns.termsAccepted` | Written by the integration when the claimant accepts the terms on the claim page. |
 
 Any other Files column (internal notes, invoices) is internal: the integration
@@ -262,7 +262,7 @@ set (matching `config/board.example.json`):
 | --- | --- | --- |
 | New | received | Nothing extra (the confirmation goes out when the claim arrives) |
 | Under review | under_review | "Being reviewed" email/SMS |
-| More info needed | more_info_needed | "We need more information" email/SMS. With no reply for `NO_RESPONSE_REMINDER_DAYS` (7), a reminder; with none `NO_RESPONSE_CLOSE_DAYS` (7) after that, the integration sets the Closed label (below) |
+| More info needed | more_info_needed | "We need more information" email/SMS. With no reply for `NO_RESPONSE_REMINDER_DAYS` (7), a reminder; with none by the end of the day `NO_RESPONSE_CLOSE_DAYS` (7) after that, the integration sets the Closed label (below) |
 | Estimate in progress | estimate_in_progress | "Preparing your estimate" |
 | Settlement offered | settlement_offered | Offer email/SMS **and the settlement document for e-signature** |
 | Settlement signed | settlement_signed | Payment form link (set by the integration when the signature is verified) |
@@ -283,12 +283,21 @@ Reply flag column to **New reply**, when those columns exist.
 
 **No reply.** A claim set to More info needed that hears nothing back (no
 message, reply or upload from the claimant) gets a reminder email and text
-after `NO_RESPONSE_REMINDER_DAYS` days, giving the date it will close; an update
-on the item says so. If there is still no reply `NO_RESPONSE_CLOSE_DAYS` days
-later, the integration sets the first label mapped to `closed` and posts
-"Closed automatically: no reply from the claimant within N days." The claimant
-gets the "Closed for no reply" message, which invites them to reply if they
-still want the claim reviewed. Changing the status at any point stops it.
+after `NO_RESPONSE_REMINDER_DAYS` days, giving the date it will close
+(`NO_RESPONSE_CLOSE_DAYS` later); an update on the item says so. The claimant
+has the whole of that date: if there is still no reply when it ends (midnight,
+New York time), the integration sets the first label mapped to `closed` and
+posts "Closed automatically: no reply from the claimant within N days." The
+claimant gets the "Closed for no reply" message, which invites them to reply if
+they still want the claim reviewed. Changing the status at any point stops it,
+and so does ticking No contact (an update says so). If the team later reopens
+the claim (any other status, internal labels included) and closes it again,
+that is an ordinary close with the usual closed message. With
+`NO_RESPONSE_CLOSE_DAYS=0` claims are reminded but never closed, and the
+reminder gives no date (an edited reminder that uses `{{closeDate}}` isn't
+used then; the default without it is sent instead). With
+`NO_RESPONSE_REMINDER_DAYS=0` nothing happens, including for reminders and
+closes already scheduled.
 
 > Every item created on the claims board, by the form, by hand or by import, is
 > treated as a new claim. Without a Source column its email address gets the
@@ -509,8 +518,8 @@ Summary:
 | `HIGHLEVEL_SETTLEMENT_TEMPLATE_ID`, `HIGHLEVEL_USER_ID` | step 6.4 |
 | `SMS_ENABLED` | `false` until section 10 is done |
 | `INVITE_DELAY_MINUTES` | optional, default `10`: how long after a team-opened item is created its invitation goes out |
-| `NO_RESPONSE_REMINDER_DAYS` | optional, default `7`: reminder after this many days on More info needed with no reply; `0` turns reminders and automatic closing off |
-| `NO_RESPONSE_CLOSE_DAYS` | optional, default `7`: days after the reminder before the claim is closed |
+| `NO_RESPONSE_REMINDER_DAYS` | optional, default `7`: reminder after this many days on More info needed with no reply; `0` turns reminders and automatic closing off, including ones already scheduled |
+| `NO_RESPONSE_CLOSE_DAYS` | optional, default `7`: the claim is closed at the end of the day (New York time) this many days after the reminder; `0` reminds without a closing date and never closes. With decimals (for trying it out) the close still waits for the end of that day |
 | `REQUIRE_TERMS_ACCEPTANCE` | optional, default `true`: claimants accept the terms (and choose texts) the first time they open their claim page |
 
 `/opt/hdc/config/board.json` (`nano /opt/hdc/config/board.json`), replacing the
@@ -769,7 +778,8 @@ text, and texting STATUS should get a reply.
   - [ ] Create an item by hand (Source empty) and type a retailer claim number
         into it within a minute: about 10 minutes later the invitation email
         arrives with that number. Tick No contact on another one: no email, and an
-        update says so.
+        update says so; set its status to Under review: still no email, and an
+        update says the status message was held back.
   - [ ] Upload 8 or more phone photos in one go: all of them appear.
   - [ ] Post `To claimant: hello` on the item: the email arrives and the message
         shows on the claim page.

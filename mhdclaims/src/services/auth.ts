@@ -26,6 +26,11 @@ export const DEVICE_CODE_LIMIT = { windowMs: 15 * 60_000, max: 3 };
 export const CLAIM_CODE_LIMIT = { windowMs: 24 * 60 * 60_000, max: 20 };
 const CLAIM_LINKS_WINDOW_MS = 60 * 60_000;
 const CLAIM_LINKS_MAX = 3;
+// Claim numbers are easy to guess (ours run in sequence), so a lookup by number
+// can be asked for by anyone: at most this many an hour, from everyone
+// together, and at most one email a day to any one claim, however often its
+// number is asked for.
+export const NUMBER_LOOKUPS_PER_HOUR = 100;
 const MAX_LISTED_CLAIMS = 20;
 const KEEP_CODES_MS = 2 * 24 * 60 * 60_000;
 // A page view also loads every thumbnail; don't write last_seen_at for each.
@@ -217,24 +222,51 @@ export function createAuthService(ctx: CoreContext, services: Services): AuthSer
     log.info({ itemId: claims[0]!.itemId, claims: claims.length }, 'auth: claim links sent');
   }
 
-  // Records one request for the subject (an HMAC of an address or claim number),
-  // unless it already had CLAIM_LINKS_MAX in the last hour. Counted whether or
-  // not the subject is known, so the limit reveals nothing.
-  const claimLinksAllowed = (kind: 'claim_links' | 'claim_link_number', subject: string): boolean =>
+  // Records one request for the subject (an HMAC of an address or claim number,
+  // or 'all' for the cap on everyone together), unless it already had max in the
+  // last hour. Counted whether or not the subject is known, so the limit reveals nothing.
+  type RateKind = 'claim_links' | 'claim_link_number' | 'claim_link_number_all';
+  const allowedNow = (kind: RateKind, subject: string, max = CLAIM_LINKS_MAX): boolean =>
     db.transaction(() => {
       const { n } = db
         .prepare('SELECT COUNT(*) AS n FROM auth_rate_events WHERE kind = ? AND subject_hash = ? AND created_at > ?')
         .get(kind, subject, isoAgo(CLAIM_LINKS_WINDOW_MS)) as { n: number };
-      if (n >= CLAIM_LINKS_MAX) return false;
+      if (n >= max) return false;
       db.prepare('DELETE FROM auth_rate_events WHERE kind = ? AND created_at < ?').run(kind, isoAgo(24 * 60 * 60_000));
       db.prepare('INSERT INTO auth_rate_events (kind, subject_hash, created_at) VALUES (?, ?, ?)').run(kind, subject, nowIso());
       return true;
     })();
 
+  // Records that the claim is being sent its link by a number lookup today (New
+  // York date), unless it already was: one such email a claim a day. Released
+  // again if the email fails, so the claimant can ask again.
+  const sentTodayKey = (claim: Claim): string => hmac(`claim-link-sent:${claim.itemId}:${businessDate(nowIso())}`);
+  const firstLinkToday = (claim: Claim): boolean =>
+    db.transaction(() => {
+      const subject = sentTodayKey(claim);
+      if (db.prepare("SELECT 1 FROM auth_rate_events WHERE kind = 'claim_link_sent' AND subject_hash = ?").get(subject)) return false;
+      db.prepare("DELETE FROM auth_rate_events WHERE kind = 'claim_link_sent' AND created_at < ?").run(isoAgo(2 * 24 * 60 * 60_000));
+      db.prepare("INSERT INTO auth_rate_events (kind, subject_hash, created_at) VALUES ('claim_link_sent', ?, ?)").run(subject, nowIso());
+      return true;
+    })();
+  const releaseLinkToday = (claim: Claim): void => {
+    db.prepare("DELETE FROM auth_rate_events WHERE kind = 'claim_link_sent' AND subject_hash = ?").run(sentTodayKey(claim));
+  };
+
+  // A lookup only ever reaches a claimant the team is already in touch with:
+  // not one whose item has No contact ticked, nor one whose claim the team
+  // opened and who hasn't been sent the invitation yet. (Their link reaches them
+  // first by the invitation, which the team controls.)
+  const mayBeSentLinks = (c: Claim): boolean => !!c.email && !c.noContact && !services.intake.invitationPending(c.itemId);
+
   // Not awaited: how long the request takes must not reveal whether there was
   // anything to send. Failures are logged; the claimant can ask again.
-  const sendInBackground = (claims: Claim[]): void => {
-    if (claims.length) void deliverClaimLinks(claims).catch((err) => log.warn({ err: safeErr(err) }, 'auth: claim links email failed'));
+  const sendInBackground = (claims: Claim[], onFailure?: () => void): void => {
+    if (!claims.length) return;
+    void deliverClaimLinks(claims).catch((err) => {
+      onFailure?.();
+      log.warn({ err: safeErr(err) }, 'auth: claim links email failed');
+    });
   };
 
   // Every path yields once the same way (in-process fakes settle here too).
@@ -243,21 +275,25 @@ export function createAuthService(ctx: CoreContext, services: Services): AuthSer
   async function sendClaimLinks(email: string): Promise<void> {
     const addr = typeof email === 'string' ? email.trim().toLowerCase() : '';
     if (addr && addr.length <= 254 && EMAIL_RE.test(addr)) {
-      const allowed = claimLinksAllowed('claim_links', hmac(`claim-links:${addr}`));
+      const allowed = allowedNow('claim_links', hmac(`claim-links:${addr}`));
       if (!allowed) log.info({}, 'auth: claim links request rate-limited');
-      sendInBackground(allowed ? repo.findClaimsByEmail(addr).filter((c) => c.email) : []);
+      sendInBackground(allowed ? repo.findClaimsByEmail(addr).filter(mayBeSentLinks) : []);
     }
     await settle();
   }
 
   // The link goes only to the claim's own email address, never to one given here.
+  // An old HDC number of a claim that took a retailer's number finds it too.
   async function sendClaimLinkForNumber(claimNumber: string): Promise<void> {
     const n = typeof claimNumber === 'string' ? validClaimNumber(claimNumber) : null;
     if (n) {
-      const allowed = claimLinksAllowed('claim_link_number', hmac(`claim-link-number:${n}`));
-      if (!allowed) log.info({}, 'auth: claim link request rate-limited');
+      const underCap = allowedNow('claim_link_number_all', 'all', NUMBER_LOOKUPS_PER_HOUR);
+      if (!underCap) log.warn({}, 'auth: claim number lookups reached the hourly limit for everyone together; not sending');
+      const allowed = underCap && allowedNow('claim_link_number', hmac(`claim-link-number:${n}`));
+      if (underCap && !allowed) log.info({}, 'auth: claim link request rate-limited');
       const claim = allowed ? repo.getClaimByNumber(n) : null;
-      sendInBackground(claim?.email ? [claim] : []);
+      const send = claim && mayBeSentLinks(claim) && firstLinkToday(claim) ? claim : null;
+      sendInBackground(send ? [send] : [], () => send && releaseLinkToday(send));
     }
     await settle();
   }

@@ -27,11 +27,12 @@ describe('claimant journey settings', () => {
     });
   });
 
-  it('can be changed, and the reminder switched off with 0', () => {
+  it('can be changed, the reminder switched off with 0, and the closing alone switched off with 0', () => {
     expect(
       loadConfig({ ...env, INVITE_DELAY_MINUTES: '30', NO_RESPONSE_REMINDER_DAYS: '0', NO_RESPONSE_CLOSE_DAYS: '3', REQUIRE_TERMS_ACCEPTANCE: 'false' }),
     ).toMatchObject({ INVITE_DELAY_MINUTES: 30, NO_RESPONSE_REMINDER_DAYS: 0, NO_RESPONSE_CLOSE_DAYS: 3, REQUIRE_TERMS_ACCEPTANCE: false });
-    expect(() => loadConfig({ ...env, NO_RESPONSE_CLOSE_DAYS: '0' })).toThrow(/NO_RESPONSE_CLOSE_DAYS/);
+    expect(loadConfig({ ...env, NO_RESPONSE_CLOSE_DAYS: '0' })).toMatchObject({ NO_RESPONSE_REMINDER_DAYS: 7, NO_RESPONSE_CLOSE_DAYS: 0 });
+    expect(() => loadConfig({ ...env, NO_RESPONSE_CLOSE_DAYS: '-1' })).toThrow(/NO_RESPONSE_CLOSE_DAYS/);
     expect(() => loadConfig({ ...env, NO_RESPONSE_REMINDER_DAYS: '-1' })).toThrow(/NO_RESPONSE_REMINDER_DAYS/);
     expect(() => loadConfig({ ...env, REQUIRE_TERMS_ACCEPTANCE: 'yes' })).toThrow(/REQUIRE_TERMS_ACCEPTANCE/);
   });

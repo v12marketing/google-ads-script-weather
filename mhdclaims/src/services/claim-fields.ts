@@ -60,6 +60,36 @@ export function businessDate(iso: string): string {
   return `${parts.year}-${parts.month}-${parts.day}`;
 }
 
+const wallFormat = new Intl.DateTimeFormat('en-US', {
+  timeZone: BUSINESS_TIME_ZONE,
+  hourCycle: 'h23',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+});
+
+// How far BUSINESS_TIME_ZONE's clocks are from UTC at the instant t, in ms
+// (negative in New York: -5 h in winter, -4 h in summer).
+function zoneOffsetMs(t: number): number {
+  const p = Object.fromEntries(wallFormat.formatToParts(new Date(t)).map((x) => [x.type, Number(x.value)]));
+  return Date.UTC(p.year!, p.month! - 1, p.day!, p.hour!, p.minute!, p.second!) - Math.floor(t / 1000) * 1000;
+}
+
+// The instant the BUSINESS_TIME_ZONE calendar date of iso ends: the midnight
+// that follows it there, in ms since the epoch. Someone told "by October 22"
+// has until then.
+export function businessDayEnd(iso: string): number {
+  const [y, m, d] = businessDate(iso).split('-').map(Number) as [number, number, number];
+  const midnight = Date.UTC(y, m - 1, d + 1); // the next day's 00:00, read as if it were UTC
+  // The offset at the guess, then again at the result: right across a DST change
+  // (New York changes at 2 a.m., so its midnight is never skipped or repeated).
+  const guess = midnight - zoneOffsetMs(midnight);
+  return midnight - zoneOffsetMs(guess);
+}
+
 // The item name comes from the public claim form, so it is the claimant's own
 // text. A word that looks like a link, domain or email address is never put in
 // a message: mail apps would make it clickable.

@@ -3,10 +3,10 @@ import type { MondayItem } from '../adapters/monday/types.js';
 import { statusKeyForLabel } from '../board-config.js';
 import { nowIso } from '../db/index.js';
 import type { ClaimPatch } from '../db/repo.js';
-import { normaliseClaimNumber, validClaimNumber } from '../domain/claim-number.js';
-import type { Claim } from '../domain/types.js';
+import { claimSeqOf, formatClaimNumber, normaliseClaimNumber, validClaimNumber } from '../domain/claim-number.js';
+import type { Claim, StatusKey } from '../domain/types.js';
 import { html, type Html } from '../web/html.js';
-import { addSystemMessageOnce, businessDate, claimColumnIds, onceFor, readClaimFields, type ClaimFields } from './claim-fields.js';
+import { addSystemMessageOnce, businessDate, claimColumnIds, columnText, onceFor, readClaimFields, type ClaimFields } from './claim-fields.js';
 import { JOB, type CoreContext, type IntakeService, type Services } from './contracts.js';
 import { ContactConflictError } from './notifier.js';
 
@@ -15,6 +15,10 @@ import { ContactConflictError } from './notifier.js';
 // re-checked a little later.
 const FILE_SYNC_DELAYS_MS = [30_000, 180_000];
 const CONTACT_RECHECK_DELAY_MS = 120_000;
+
+// A claim the team finished with before its claimant ever heard from us (sorted
+// out by phone, opened by mistake): no invitation goes out while it is on one of these.
+const FINISHED: ReadonlySet<StatusKey> = new Set<StatusKey>(['closed', 'denied', 'payment_sent']);
 
 // For one-time note keys, so typed values don't end up in processed_events as is.
 const keyHash = (s: string): string => createHash('sha256').update(s).digest('hex').slice(0, 16);
@@ -41,6 +45,7 @@ export function createIntakeService(ctx: CoreContext, services: Services): Intak
       settlementAmount: f.settlementAmount,
       clientName: f.clientName,
       damageType: f.damageType,
+      noContact: f.noContact,
       ...(statusKey ? { statusKey, statusLabel: f.statusLabel } : {}),
     };
   }
@@ -54,9 +59,22 @@ export function createIntakeService(ctx: CoreContext, services: Services): Intak
   // when it reads the same once normalised.
   const showsClaimNumber = (claim: Claim, f: ClaimFields): boolean => normaliseClaimNumber(f.claimNumber) === claim.claimNumber;
 
+  // The team may have typed a number into Claim # since the item was read
+  // (often the retailer's, a moment after creating the item): writing ours over
+  // it would lose it. So the column is read again just before. If it now holds
+  // something else, it is left alone; its webhook refreshes the claim, which
+  // takes that number up (or writes ours back, saying why).
+  async function claimNumberColumnAsRead(claim: Claim, f: ClaimFields): Promise<boolean> {
+    const now = await monday.getItem(claim.itemId, [cols.claimNumber]);
+    const typed = normaliseClaimNumber(columnText(now?.columnValues[cols.claimNumber]));
+    if (!typed || typed === normaliseClaimNumber(f.claimNumber)) return true;
+    log.info({ itemId: claim.itemId }, 'intake: Claim # changed on the board since it was read; leaving it for the refresh that follows');
+    return false;
+  }
+
   async function writeBack(claim: Claim, f: ClaimFields): Promise<void> {
     const values: Record<string, unknown> = {};
-    if (!showsClaimNumber(claim, f)) values[cols.claimNumber] = claim.claimNumber;
+    if (!showsClaimNumber(claim, f) && (await claimNumberColumnAsRead(claim, f))) values[cols.claimNumber] = claim.claimNumber;
     // The date the claimant is told (and the portal shows), not the UTC date.
     const date = businessDate(claim.receivedAt);
     if (cols.dateReceived && f.dateReceived !== date) values[cols.dateReceived] = { date };
@@ -106,20 +124,25 @@ export function createIntakeService(ctx: CoreContext, services: Services): Intak
 
   // --- claim numbers ---
 
-  const adoptedNote = (claim: Claim, to: string): Html => {
-    // The payment form link carries a signature of the claim number (payment.ts).
-    const paymentLinkOut = !!claim.settlementSignedAt && !claim.paymentDetailsReceivedAt;
-    return html`<p>Claim number changed to ${to}.</p>${
-      paymentLinkOut
-        ? html`\n<p>The payment form link emailed before this change won't verify any more. The claimant should use the one on their claim page.</p>`
-        : ''
-    }`;
-  };
+  const adoptedNote = (to: string): Html => html`<p>Claim number changed to ${to}.</p>`;
 
-  const refusedNote = (typed: string, claim: Claim, holder: Claim | null): Html =>
+  const refusedNote = (typed: string, claim: Claim, holder: Claim | null, notOurs: boolean): Html =>
     holder
       ? html`<p>The claim number "${typed}" is already used by another claim (Monday item ${holder.itemId}), so this claim keeps ${claim.claimNumber}, which has been put back in the column. If two retailers use the same number, add something to tell them apart, e.g. a prefix.</p>`
-      : html`<p>The claim number "${typed}" can't be used, so this claim keeps ${claim.claimNumber}, which has been put back in the column. A claim number is 2 to 40 letters, numbers, spaces and - _ / . # characters; ours look like HDC-000123.</p>`;
+      : notOurs
+        ? html`<p>The claim number "${typed}" can't be used, so this claim keeps ${claim.claimNumber}, which has been put back in the column. HDC numbers are given out by the integration, one per claim; this claim's own is ${formatClaimNumber(claim.seq)}.</p>`
+        : html`<p>The claim number "${typed}" can't be used, so this claim keeps ${claim.claimNumber}, which has been put back in the column. A claim number is 2 to 40 letters, numbers, spaces and - _ / . # characters, with at least one number, and doesn't look like a web address; ours look like HDC-000123.</p>`;
+
+  // The settlement document (and with it the payment form link, which signs the
+  // claim number) carries the number it went out with, and the claimant signs
+  // what it says: the claim keeps it from then on. A send of unknown outcome
+  // counts, as the document may have gone.
+  const settlementOut = (c: Claim): boolean => !!(c.settlementSentAt || c.settlementSignedAt || c.settlementAttemptAt);
+
+  // Set with a renumbering, in the same transaction, and cleared once the
+  // HighLevel contact has the new number (afterFields): a sync that fails then is
+  // tried again by every refresh until it works.
+  const numberSyncKey = (itemId: string): string => `contact-number-sync:${itemId}`;
 
   // A number the team typed into the Claim # column (often the retailer's, a
   // minute after the item was created and numbered by us) is adopted when it is
@@ -132,31 +155,46 @@ export function createIntakeService(ctx: CoreContext, services: Services): Intak
     const typed = normaliseClaimNumber(f.claimNumber);
     if (!typed || typed === claim.claimNumber) return claim;
     const itemId = claim.itemId;
+    if (settlementOut(claim)) {
+      await onceFor(ctx, `claim-number-locked:${itemId}:${keyHash(typed)}`, (once) =>
+        monday.createUpdate(
+          itemId,
+          html`<p>Claim number not changed: the settlement document already went out with ${claim.claimNumber}. It has been put back in the column.</p>`.value,
+          once,
+        ),
+      );
+      return claim;
+    }
     const valid = validClaimNumber(typed);
-    if (valid && !repo.claimHoldingNumber(valid, itemId)) {
+    // Of our own numbers, only the claim's own (back from a retailer's number).
+    const seq = claimSeqOf(valid);
+    const notOurs = seq !== null && seq !== claim.seq;
+    const holder = valid ? repo.claimHoldingNumber(valid, itemId) : null;
+    if (valid && !holder && !notOurs) {
       const from = claim.claimNumber;
       // Posted first: a retry after the renumbering finds nothing to do and would never post it.
       await onceFor(ctx, `claim-number-changed:${itemId}:${keyHash(`${from}>${valid}`)}`, (once) =>
-        monday.createUpdate(itemId, adoptedNote(claim, valid).value, once),
+        monday.createUpdate(itemId, adoptedNote(valid).value, once),
       );
-      if (repo.renumberClaim(itemId, valid) === 'changed') {
+      const changed = db.transaction(() => {
+        const result = repo.renumberClaim(itemId, valid);
+        if (result === 'changed') repo.markEventProcessed(numberSyncKey(itemId));
+        return result;
+      })();
+      if (changed === 'changed') {
         log.info({ itemId }, 'intake: adopted the claim number typed on the board');
-        const renumbered = repo.getClaim(itemId) ?? claim;
-        // The contact's claim_number field feeds HighLevel merge fields and the
-        // settlement workflows' webhooks. Before intake is done, it does this itself.
-        if (intakeDone(itemId) && renumbered.highlevelContactId) await contactReady(renumbered);
-        return renumbered;
+        return repo.getClaim(itemId) ?? claim;
       }
     }
     await onceFor(ctx, `claim-number-refused:${itemId}:${keyHash(typed)}`, (once) =>
-      monday.createUpdate(itemId, refusedNote(typed, claim, valid ? repo.claimHoldingNumber(valid, itemId) : null).value, once),
+      monday.createUpdate(itemId, refusedNote(typed, claim, holder, notOurs).value, once),
     );
     return claim;
   }
 
   // After intake: the column was cleared, or holds a number we couldn't use.
   async function writeClaimNumber(claim: Claim, f: ClaimFields): Promise<void> {
-    if (showsClaimNumber(claim, f)) return;
+    if (showsClaimNumber(claim, f) || !(await claimNumberColumnAsRead(claim, f))) return;
     await monday.changeColumnValues(board.claimsBoardId, claim.itemId, { [cols.claimNumber]: claim.claimNumber });
   }
 
@@ -170,10 +208,17 @@ export function createIntakeService(ctx: CoreContext, services: Services): Intak
   const inviteDueKey = (itemId: string): string => `invite-due:${itemId}`;
   const inviteDoneKey = (itemId: string): string => `invite-done:${itemId}`;
   const openedByTeam = (itemId: string): boolean => repo.isEventProcessed(openedKey(itemId));
+  // A claim the team opened whose claimant hasn't had the invitation yet.
+  const invitationPending = (itemId: string): boolean => openedByTeam(itemId) && !repo.isEventProcessed(inviteDoneKey(itemId));
 
   // The confirmation, through a contact that is the claim's own. 'unreachable':
   // no email, and no texts allowed either.
   async function sendConfirmation(claim: Claim): Promise<'sent' | 'conflict' | 'unreachable'> {
+    if (claim.noContact) {
+      // Not sent (the notifier tells the team), and not sent later either.
+      await services.notifier.notify(claim, 'confirmation', {}, { eventKey: `confirmation:${claim.itemId}` });
+      return 'sent';
+    }
     if (claim.email || claim.phone) {
       // On a conflict the team has been told; the confirmation goes out on a
       // later run once the details are fixed.
@@ -239,10 +284,24 @@ export function createIntakeService(ctx: CoreContext, services: Services): Intak
   // The invitation for a claim the team opened, once its delay is over: with the
   // claim number and details as they are now. Held while No contact is ticked
   // (the team is told once); a later refresh with the box unticked sends it.
+  // Not sent while the claim is closed, denied or paid (the team is told once):
+  // it stays due, so a claim reopened later still gets it before anything else.
   // Email only: these claimants haven't agreed to texts.
   async function inviteIfDue(claim: Claim, f: ClaimFields): Promise<void> {
     const itemId = claim.itemId;
     if (!openedByTeam(itemId) || !repo.isEventProcessed(inviteDueKey(itemId)) || repo.isEventProcessed(inviteDoneKey(itemId))) return;
+
+    if (claim.statusKey && FINISHED.has(claim.statusKey)) {
+      await onceFor(ctx, `invite-finished:${itemId}`, (once) =>
+        monday.createUpdate(
+          itemId,
+          html`<p>The claim's status is "${claim.statusLabel ?? claim.statusKey}", so the claimant wasn't sent an invitation (nothing has been sent to them about this claim). If it is reopened, the invitation goes out before anything else.</p>`
+            .value,
+          once,
+        ),
+      );
+      return;
+    }
 
     if (fromClaimForm(f)) {
       // The form's answers (its Source) reached the item after create_item: the
@@ -290,12 +349,23 @@ export function createIntakeService(ctx: CoreContext, services: Services): Intak
     from: 'intake' | 'refresh',
   ): Promise<void> {
     claim = await adoptTypedNumber(claim, f);
-    if (!intakeDone(claim.itemId)) await finishIntake(claim, f, from);
+    const itemId = claim.itemId;
+    if (!intakeDone(itemId)) await finishIntake(claim, f, from);
     else {
       await writeClaimNumber(claim, f);
-      if (changed.contactChanged && (claim.email || claim.phone)) await contactReady(claim, changed.formerPhone);
+      // The contact carries the claim number too (HighLevel merge fields, the
+      // settlement workflows' webhooks), so after a renumbering it is synced
+      // until that has worked. A claim without a contact yet gets one with the
+      // right number when it is first written to.
+      const numberPending = repo.isEventProcessed(numberSyncKey(itemId));
+      const sync = changed.contactChanged || (numberPending && !!claim.highlevelContactId);
+      if (sync && (claim.email || claim.phone)) {
+        if ((await contactReady(claim, changed.formerPhone)) && numberPending) repo.forgetEvent(numberSyncKey(itemId));
+      } else if (numberPending) {
+        repo.forgetEvent(numberSyncKey(itemId));
+      }
     }
-    await inviteIfDue(repo.getClaim(claim.itemId) ?? claim, f);
+    await inviteIfDue(repo.getClaim(itemId) ?? claim, f);
   }
 
   async function handleItemCreated(itemId: string): Promise<void> {
@@ -373,5 +443,18 @@ export function createIntakeService(ctx: CoreContext, services: Services): Intak
     await refreshClaim(itemId);
   }
 
-  return { handleItemCreated, refreshClaim, handleInvitationDue, openedByTeam };
+  // A claim the team opened hears from us first by its invitation. Called just
+  // before anything else would go to its claimant (a status message, a "To
+  // claimant:" message): the invitation is made due and sent now, as the item is.
+  // False when it still hasn't gone (No contact, no email, a contact problem,
+  // or the claim is closed: the team has been told why); the message must not
+  // go either.
+  async function inviteFirst(itemId: string): Promise<boolean> {
+    if (!invitationPending(itemId)) return true;
+    repo.markEventProcessed(inviteDueKey(itemId));
+    await refreshClaim(itemId);
+    return !invitationPending(itemId);
+  }
+
+  return { handleItemCreated, refreshClaim, handleInvitationDue, openedByTeam, invitationPending, inviteFirst };
 }

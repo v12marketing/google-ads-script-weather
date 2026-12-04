@@ -20,7 +20,11 @@ With the optional Source column, only items whose Source is the form's get the
 confirmation; any other new item was opened by the team, and job
 `claim.invitation_due` sends the invitation (email only) `INVITE_DELAY_MINUTES`
 later, re-reading the item first (held while No contact is ticked; a refresh
-after it is unticked sends it).
+after it is unticked sends it; not sent while the claim is closed, denied or
+paid, but still due if it is reopened). The invitation is always the
+claimant's first message: a status message or `To claimant:` message due
+before it sends it at once first (`intake.inviteFirst`), and waits with it
+(dropped, with a note) when it can't go.
 Intake is resumable: a status or file event on an item whose intake didn't finish
 completes it. Any item created on
 the claims board is treated as a claim (form, manual, import). Files in the form's
@@ -28,11 +32,17 @@ photo column may arrive after `create_item`, so intake schedules delayed file sy
 
 **Claim numbers.** Every claim has a sequence number; its claim number is ours
 (`HDC-000123`) or a retailer's, stored normalised (`domain/claim-number.ts`).
-The Claim # column is subscribed: a different valid number no other claim has
-is adopted (one update on the item, the HighLevel contact re-synced); a cleared,
-invalid or taken one is overwritten with the claim's number (with an update
-saying why). Our own write-back reads the same as the claim, so it ends there.
-A payment form link signed for the old number stops verifying.
+A valid number has a digit and doesn't read like a web address. The Claim #
+column is subscribed: a different valid number no other claim has is adopted
+(one update on the item; the HighLevel contact is re-synced, retried by later
+refreshes until it works: `contact-number-sync:<itemId>`); a cleared, invalid or
+taken one, an HDC number other than the claim's own, or any change once a
+settlement document has gone out, is overwritten with the claim's number (with
+an update saying why). The column is read again just before that write, and a
+number typed meanwhile is left for its own webhook. Our own write-back reads
+the same as the claim, so it ends there. `getClaimByNumber` (claim lookups,
+admin search) and inbound routing still find a claim by its own HDC number
+after it took a retailer's.
 
 **Status change.** `change_status_column_value` → job → `status`: map the label to
 a `StatusKey` via `config/board.json`; unknown labels are internal (no message).
@@ -45,12 +55,15 @@ for that status. `settlement_offered` also starts the settlement.
 **No reply.** A status change to `more_info_needed` records `awaitingSince` and
 queues `claim.no_response_reminder` (`NO_RESPONSE_REMINDER_DAYS`). It does nothing
 unless the claim (cache and board) is still on that same request with no
-message, reply or upload from the claimant since; then it sends the reminder
-with the close date and queues `claim.no_response_close`
-(`NO_RESPONSE_CLOSE_DAYS`), which, under the same checks, marks the claim
-closed for no reply and sets the board's closed label. The status job that
-follows sends `closed_no_response` instead of `closed`; any later status other
-than closed clears the mark.
+message, reply or upload from the claimant since (and No contact isn't ticked);
+then it sends the reminder with the close date and queues
+`claim.no_response_close` for the end of that date in New York
+(`NO_RESPONSE_CLOSE_DAYS`; with 0, no close and no date), which, under the same
+checks made again after its board read, sets the board's closed label and then
+marks the claim closed for no reply. The mark is a one-shot: the first status
+event after it takes it, and if that is closed it sends `closed_no_response`
+instead of `closed`; any other status event, internal labels included, clears
+it. `NO_RESPONSE_REMINDER_DAYS=0` makes queued jobs stand down.
 
 **Contact identity.** HighLevel sends to a contact's own email/phone and its
 upsert matches on email OR phone. So a claim's messages only go through a
@@ -129,7 +142,17 @@ once per claim (`REQUIRE_TERMS_ACCEPTANCE`), the claimant accepts the terms and
 chooses texts before anything else on the page works; a job writes the date
 and a changed texts choice to the item. `/find-my-claim` ("Manage your claim")
 emails a claim's link to the claim's own address for its claim number, or links
-for an address, without revealing whether either is known.
+for an address, without revealing whether either is known. Number lookups are
+limited per number (3 an hour), for everyone together (100 an hour) and to one
+email per claim per day; neither lookup sends to a claim with No contact
+ticked or one the team opened whose invitation hasn't gone out.
+
+**No contact.** While the item's optional No contact box is ticked
+(`claim.noContact`, refreshed with the other fields), nothing automated reaches
+the claimant: the notifier refuses every template but `login_code` and posts
+one update per held-back event; `To claimant:` messages, settlement documents
+and STATUS replies are refused with a note; no no-reply wait starts. Nothing
+held back is sent later; unticking it sends only a due invitation.
 
 ## Code layout
 

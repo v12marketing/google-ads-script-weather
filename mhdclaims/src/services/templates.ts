@@ -250,6 +250,24 @@ const EVENT_DEFAULTS: Record<EventTemplateKey, Omit<MessageTemplate, 'key'>> = {
   },
 };
 
+// The reminder's default when claims aren't closed for no reply
+// (NO_RESPONSE_CLOSE_DAYS=0): the same, without a closing date to keep to.
+export const REMINDER_WITHOUT_CLOSING: Readonly<MessageTemplate> = Object.freeze({
+  key: 'no_response_reminder',
+  emailSubject: EVENT_DEFAULTS.no_response_reminder.emailSubject,
+  emailBody: email(
+    "We're still waiting for the information we asked for on your claim {{claimNumber}}, and we'd like to keep your claim moving.",
+    'Please reply to this email, or add the information on your claim page, as soon as you can.',
+    claimLink('Open your claim page:'),
+  ),
+  sms: 'Home Delivery Claims: We still need your reply for claim {{claimNumber}}. Please reply or add the information on your claim page: {{portalUrl}}',
+  portalText: '',
+});
+
+// Uses the closing date: written for claims that are closed for no reply.
+export const namesCloseDate = (t: Pick<MessageTemplate, 'emailSubject' | 'emailBody' | 'sms'>): boolean =>
+  [t.emailSubject, t.emailBody, t.sms].some((s) => /\{\{\s*closeDate\s*\}\}/.test(s));
+
 export const DEFAULT_TEMPLATES: Readonly<Record<TemplateKey, Readonly<MessageTemplate>>> = Object.freeze(
   Object.fromEntries(
     Object.entries({ ...STATUS_DEFAULTS, ...EVENT_DEFAULTS }).map(([key, t]) => [key, Object.freeze({ key, ...t })]),
@@ -295,12 +313,25 @@ const LIMITS = { emailSubject: 200, emailBody: 20_000, sms: 1_000, portalText: 5
 const normalize = (s: unknown): string => (typeof s === 'string' ? s.replace(/\r\n?/g, '\n') : '');
 
 export function createTemplateService(ctx: CoreContext, services: Services): TemplateService {
-  const getDefault = (key: TemplateKey): MessageTemplate => ({ ...DEFAULT_TEMPLATES[assertKey(key)] });
+  // With NO_RESPONSE_CLOSE_DAYS=0 claims are reminded but never closed, so the
+  // reminder must not give a date by which they will be.
+  const closing = (): boolean => ctx.config.NO_RESPONSE_CLOSE_DAYS > 0;
+  const getDefault = (key: TemplateKey): MessageTemplate =>
+    assertKey(key) === 'no_response_reminder' && !closing() ? { ...REMINDER_WITHOUT_CLOSING } : { ...DEFAULT_TEMPLATES[key] };
 
   return {
     getDefault,
 
-    get: (key) => ctx.repo.getTemplateOverride(assertKey(key)) ?? getDefault(key),
+    get(key) {
+      const saved = ctx.repo.getTemplateOverride(assertKey(key));
+      // An edited reminder is used only while it fits the setting it was written
+      // for: one that gives the closing date while closing is off would promise
+      // a close that never comes, and one without it while closing is on would
+      // let a claim close on a date the claimant was never told. The default
+      // for the current setting is sent instead.
+      if (saved && key === 'no_response_reminder' && namesCloseDate(saved) !== closing()) return getDefault(key);
+      return saved ?? getDefault(key);
+    },
 
     save(t, updatedBy) {
       const key = assertKey(t.key);
