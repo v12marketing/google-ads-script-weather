@@ -6,3 +6,6 @@ data/
 *.sqlite-*
 coverage/
 config/board.json
+# Written on the test server by deploy/setup-test-site.sh
+deploy/Caddyfile.test
+deploy/docker-compose.override.yml
