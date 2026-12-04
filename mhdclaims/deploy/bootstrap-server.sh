@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Prepares a fresh Ubuntu 24.04 server for the HomeDeliveryClaims.com service.
+# Prepares a fresh Ubuntu 24.04 or 26.04 server for the HomeDeliveryClaims.com service.
 # Run it once as root; running it again is safe (it only fixes what is missing):
 #
 #   bash bootstrap-server.sh
@@ -47,8 +47,8 @@ fail() {
 [ -r /etc/os-release ] || fail "Can't tell which system this is (no /etc/os-release)."
 # shellcheck disable=SC1091
 . /etc/os-release
-if [ "${ID:-}" != "ubuntu" ] || [ "${VERSION_ID:-}" != "24.04" ]; then
-  fail "This script is for Ubuntu 24.04; this server runs ${PRETTY_NAME:-something else}."
+if [ "${ID:-}" != "ubuntu" ] || { [ "${VERSION_ID:-}" != "24.04" ] && [ "${VERSION_ID:-}" != "26.04" ]; }; then
+  fail "This script is for Ubuntu 24.04 or 26.04; this server runs ${PRETTY_NAME:-something else}."
 fi
 [[ "$DEPLOY_USER" =~ ^[a-z_][a-z0-9_-]*$ ]] || fail "DEPLOY_USER must be a plain lower-case user name."
 CODENAME="${UBUNTU_CODENAME:-${VERSION_CODENAME:-noble}}"
@@ -150,7 +150,7 @@ PasswordAuthentication no
 KbdInteractiveAuthentication no
 PermitRootLogin prohibit-password
 EOF
-  # sshd -t needs this folder, which Ubuntu 24.04 only creates once sshd has run.
+  # sshd -t needs this folder, which Ubuntu only creates once sshd has run.
   install -d -m 0755 /run/sshd
   if sshd -t; then
     systemctl try-reload-or-restart ssh

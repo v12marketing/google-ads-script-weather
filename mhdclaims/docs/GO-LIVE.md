@@ -8,11 +8,13 @@ before January. Commands run on the server unless a step says otherwise; `<IPv4>
 
 Run it on a **new Hetzner Cloud server of its own** in **Ashburn, VA** (Hillsboro, OR, if most
 claimants are in the West), with the Docker setup already in this repo (the app, plus Caddy for
-automatic HTTPS). Size: shared AMD, 3 vCPU, 4 GB RAM, 80 GB disk (CPX21, or the console's current
-equivalent; the CX22 named in SETUP.md isn't offered in the US locations). Approximate cost:
-US$10-15 a month for the server, +20% for Hetzner's daily server backups, and about $5 a month for
-a Storage Box for off-site data backups: **roughly $15-25 a month in all** (the console shows the
-exact price). Don't reuse the AI-agent server: claim data is personal information, and on a server
+automatic HTTPS). Size: shared AMD, 2-3 vCPU, 4 GB RAM, 80 GB disk. Hetzner's list prices (from
+its API, Dec 4, 2026; the console shows the exact price): CPX21 in Ashburn about **EUR 37.50 a
+month**; the same class in Helsinki (CPX22) about **EUR 19.50**. Add 20% for Hetzner's daily server
+backups and about EUR 5 a month for a Storage Box for off-site data backups. A server in Europe
+works just as well technically (a little slower for US visitors); where claim data may be stored
+is a question for counsel, and the privacy policy must say where it is. A test site holds only
+test data, so it can run anywhere. Don't reuse the AI-agent server: claim data is personal information, and on a server
 that runs nothing else, a problem in the other project can't expose it, nothing competes for the
 web ports, and this site can be updated, rebooted and restored on its own schedule.
 
@@ -60,7 +62,7 @@ and security rests on `.env`, not on the code being secret. `coming-soon/` stays
 
 ### 2. Create the server, and DNS for the test site
 
-- Hetzner console, **Create server**: Ashburn; image **Ubuntu 24.04**; type as above; your SSH
+- Hetzner console, **Create server**: Ashburn; image **Ubuntu 24.04 or 26.04**; type as above; your SSH
   key; tick **Backups**; name `hdc-prod`. Note its IPv4 and IPv6 addresses.
 - **Firewalls > Create firewall**, applied to it. Inbound: TCP 22 (from your own IP if you can),
   TCP 80, TCP 443 and UDP 443 from anywhere. Docker's ports bypass the server's own firewall.
