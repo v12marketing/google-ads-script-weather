@@ -206,6 +206,10 @@ export interface AuthService {
   // be sent at all until the team fixes the claim's contact (they've been told).
   sendLoginCode(claim: Claim, deviceId: string): Promise<LoginCodeResult>;
   verifyLoginCode(claim: Claim, deviceId: string, code: string, userAgent?: string): LoginCodeCheck;
+  // Demo mode (DEMO_MODE, the test site) only, null otherwise: the code this
+  // browser was last sent for the claim, while it still works, so the sign-in
+  // screen can show it to testers who have no inbox.
+  demoLoginCode(claim: Claim, deviceId: string | undefined): string | null;
   newDeviceId(): string;
   csrfToken(deviceId: string, itemId: string): string;
   checkCsrf(deviceId: string, itemId: string, token: string | undefined): boolean;

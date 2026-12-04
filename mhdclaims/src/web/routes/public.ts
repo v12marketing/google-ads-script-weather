@@ -50,13 +50,13 @@ function sendPage(
   reply: FastifyReply,
   p: PublicPage,
   path: string | undefined,
-  opts: { status?: number; frameSrc?: string[] } = {},
+  opts: { status?: number; frameSrc?: string[]; demo?: boolean } = {},
 ): FastifyReply {
   return reply
     .status(opts.status ?? 200)
     .type('text/html; charset=utf-8')
     .header('Content-Security-Policy', contentSecurityPolicy(opts.frameSrc))
-    .send(page({ ...p, path }));
+    .send(page({ ...p, path, demo: opts.demo }));
 }
 
 // Webhook callers and API-style clients get JSON errors, browsers get pages.
@@ -93,6 +93,8 @@ function claimFormUrl(raw: string): URL | null {
 }
 
 export async function registerPublicRoutes(app: FastifyInstance, ctx: AppContext): Promise<void> {
+  // Every page here, with the test-site banner when DEMO_MODE is on.
+  const show: typeof sendPage = (reply, p, path, opts = {}) => sendPage(reply, p, path, { ...opts, demo: ctx.config.DEMO_MODE });
   const base = ctx.config.PUBLIC_BASE_URL.replace(/\/+$/, '');
 
   // Content is static, so each page is built once.
@@ -104,7 +106,7 @@ export async function registerPublicRoutes(app: FastifyInstance, ctx: AppContext
     ['/terms', termsPage()],
   ];
   for (const [path, p] of pages) {
-    app.get(path, async (_req, reply) => sendPage(reply, p, path));
+    app.get(path, async (_req, reply) => show(reply, p, path));
   }
 
   const formUrl = claimFormUrl(ctx.board.claimForm.embedUrl);
@@ -113,7 +115,7 @@ export async function registerPublicRoutes(app: FastifyInstance, ctx: AppContext
     ? [...FORM_FRAME_SRC, ...(formUrl.hostname.endsWith('.monday.com') ? [] : [formUrl.origin])]
     : [];
   const startPage = startClaimPage(formUrl ? ctx.board.claimForm.embedUrl : null);
-  app.get('/start-a-claim', async (_req, reply) => sendPage(reply, startPage, '/start-a-claim', { frameSrc }));
+  app.get('/start-a-claim', async (_req, reply) => show(reply, startPage, '/start-a-claim', { frameSrc }));
 
   // Manage your claim: by claim number (the main way in) or by email address,
   // POST-redirect-GET. The same answer whether or not we have the claim or the
@@ -122,7 +124,7 @@ export async function registerPublicRoutes(app: FastifyInstance, ctx: AppContext
   const sentByEmail = findClaimSentPage('email');
   const sentByNumber = findClaimSentPage('number');
   app.get<{ Querystring: { sent?: unknown } }>('/find-my-claim', async (req, reply) =>
-    sendPage(reply, req.query.sent === '1' ? sentByEmail : req.query.sent === 'number' ? sentByNumber : findForm, '/find-my-claim'),
+    show(reply, req.query.sent === '1' ? sentByEmail : req.query.sent === 'number' ? sentByNumber : findForm, '/find-my-claim'),
   );
 
   app.post<{ Body: Record<string, unknown> | undefined }>(
@@ -143,7 +145,7 @@ export async function registerPublicRoutes(app: FastifyInstance, ctx: AppContext
             errorField: 'claimNumber',
             error: 'Enter your claim number as it appears in our emails, like HDC-000123.',
           });
-          return sendPage(reply, p, '/find-my-claim', { status: 400 });
+          return show(reply, p, '/find-my-claim', { status: 400 });
         }
         if (human) {
           try {
@@ -158,7 +160,7 @@ export async function registerPublicRoutes(app: FastifyInstance, ctx: AppContext
       const email = parseEmail(body.email);
       if (!email) {
         const p = findClaimFormPage({ email: typed(body.email, 254), errorField: 'email', error: 'Enter a valid email address, like name@example.com.' });
-        return sendPage(reply, p, '/find-my-claim', { status: 400 });
+        return show(reply, p, '/find-my-claim', { status: 400 });
       }
       if (human) {
         try {
@@ -189,7 +191,7 @@ export async function registerPublicRoutes(app: FastifyInstance, ctx: AppContext
 
   app.setNotFoundHandler(async (req, reply) => {
     if (wantsJson(req)) return reply.status(404).send({ statusCode: 404, error: 'Not Found' });
-    return sendPage(reply, notFoundPage(), undefined, { status: 404 });
+    return show(reply, notFoundPage(), undefined, { status: 404 });
   });
 
   // Never shows error details. Keeps the status of client errors (validation 400,
@@ -223,6 +225,6 @@ export async function registerPublicRoutes(app: FastifyInstance, ctx: AppContext
           : status < 500
             ? badRequestPage(status, claimantMessage)
             : serverErrorPage(status);
-    return sendPage(reply, p, undefined, { status });
+    return show(reply, p, undefined, { status });
   });
 }

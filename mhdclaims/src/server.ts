@@ -7,6 +7,8 @@ import { buildContext } from './context.js';
 import { buildApp } from './web/app.js';
 import { MondayClient } from './adapters/monday/client.js';
 import { HighLevelClient } from './adapters/highlevel/client.js';
+import { DemoHighLevel } from './adapters/highlevel/demo.js';
+import { openDb } from './db/index.js';
 import { DiskFileStore } from './services/storage.js';
 import { JOB } from './services/contracts.js';
 import { pruneOldRecords, STOP_TIMEOUT_MS } from './services/jobs.js';
@@ -25,14 +27,21 @@ function loadSettings() {
 const { config, board } = loadSettings();
 const log = pino({ level: config.LOG_LEVEL });
 
+const db = openDb(config.DATA_DIR);
+
 const ctx = buildContext({
   config,
   board,
   monday: new MondayClient(config),
-  highlevel: new HighLevelClient(config),
+  // The test site keeps what it would send instead of sending it (DEMO_MODE).
+  highlevel: config.DEMO_MODE ? new DemoHighLevel(db, config) : new HighLevelClient(config),
   store: new DiskFileStore(join(config.DATA_DIR, 'files')),
   log,
+  db,
 });
+if (config.DEMO_MODE) {
+  log.warn('DEMO_MODE=true: test site. HighLevel is not used; no email, text or settlement document reaches anyone (see /admin/outbox)');
+}
 
 const app = await buildApp(ctx);
 

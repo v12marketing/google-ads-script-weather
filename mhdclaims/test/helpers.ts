@@ -2,6 +2,7 @@ import { parseBoardConfig, type BoardConfig, type BoardConfigInput } from '../sr
 import { testConfig, type AppConfig } from '../src/config.js';
 import { buildContext } from '../src/context.js';
 import { openDb } from '../src/db/index.js';
+import { DemoHighLevel } from '../src/adapters/highlevel/demo.js';
 import { FakeHighLevel } from '../src/adapters/highlevel/fake.js';
 import { FakeMonday } from '../src/adapters/monday/fake.js';
 import { MemoryFileStore } from '../src/services/storage.js';
@@ -29,14 +30,18 @@ export interface TestEnv {
   config: AppConfig;
 }
 
-export function makeTestEnv(
-  opts: { config?: Partial<AppConfig>; board?: Partial<BoardConfigInput>; columns?: OptionalColumn[] | 'all' } = {},
-): TestEnv {
-  const config = testConfig(opts.config);
+type EnvOptions = { config?: Partial<AppConfig>; board?: Partial<BoardConfigInput>; columns?: OptionalColumn[] | 'all' };
+
+function testBoard(opts: EnvOptions): BoardConfig {
   const wanted = new Set<string>(opts.columns === 'all' ? OPTIONAL_COLUMNS : (opts.columns ?? []));
   const example = structuredClone(boardExample) as BoardConfigInput;
   for (const k of OPTIONAL_COLUMNS) if (!wanted.has(k)) delete example.columns[k];
-  const board = parseBoardConfig({ ...example, ...opts.board });
+  return parseBoardConfig({ ...example, ...opts.board });
+}
+
+export function makeTestEnv(opts: EnvOptions = {}): TestEnv {
+  const config = testConfig(opts.config);
+  const board = testBoard(opts);
   const monday = new FakeMonday(config.MONDAY_INTEGRATION_USER_ID);
   const highlevel = new FakeHighLevel();
   const store = new MemoryFileStore();
@@ -44,9 +49,24 @@ export function makeTestEnv(
   return { ctx, monday, highlevel, store, board, config };
 }
 
+export type DemoTestEnv = Omit<TestEnv, 'highlevel'> & { highlevel: DemoHighLevel };
+
+// The test site: DEMO_MODE on, and HighLevel replaced by the demo stand-in over
+// the app's own database, as src/server.ts wires it.
+export function makeDemoEnv(opts: EnvOptions = {}): DemoTestEnv {
+  const config = testConfig({ DEMO_MODE: true, ...opts.config });
+  const board = testBoard(opts);
+  const monday = new FakeMonday(config.MONDAY_INTEGRATION_USER_ID);
+  const db = openDb(':memory:');
+  const highlevel = new DemoHighLevel(db, config);
+  const store = new MemoryFileStore();
+  const ctx = buildContext({ config, board, monday, highlevel, store, log: silentLog, db });
+  return { ctx, monday, highlevel, store, board, config };
+}
+
 // Adds an item shaped like a claim-form submission to the fake claims board.
 export function addClaimItem(
-  env: TestEnv,
+  env: Pick<TestEnv, 'board' | 'monday'>,
   o: { name?: string; email?: string; phone?: string; smsOptIn?: boolean; status?: string; amount?: number; source?: string } = {},
 ) {
   const c = env.board.columns;

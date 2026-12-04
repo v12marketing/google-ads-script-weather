@@ -82,6 +82,12 @@ export function createAuthService(ctx: CoreContext, services: Services): AuthSer
   const deviceHash = (deviceId: string): string => createHash('sha256').update(deviceId).digest('hex');
   const codeHash = (itemId: string, devHash: string, code: string): string => hmac(`login-code:${itemId}:${devHash}:${code}`);
   const validDevice = (deviceId: string | undefined): deviceId is string => typeof deviceId === 'string' && DEVICE_ID_RE.test(deviceId);
+  // Demo mode (the test site) only: the code is worked out from the claim, the
+  // browser and the moment it was asked for, instead of drawn at random, so the
+  // sign-in screen can show it to that browser (testers have no inbox; see
+  // demoLoginCode). Nothing more is stored. Random everywhere else.
+  const demoCode = (itemId: string, devHash: string, createdAt: string): string =>
+    String(parseInt(hmac(`demo-login-code:${itemId}:${devHash}:${createdAt}`).slice(0, 12), 16) % 1_000_000).padStart(6, '0');
 
   function isDeviceTrusted(claim: Claim, deviceId: string | undefined): boolean {
     if (!validDevice(deviceId)) return false;
@@ -124,11 +130,12 @@ export function createAuthService(ctx: CoreContext, services: Services): AuthSer
         .get(claim.itemId, isoAgo(CLAIM_CODE_LIMIT.windowMs)) as { n: number };
       if (forClaim >= CLAIM_CODE_LIMIT.max) return { limited: 'claim' };
       db.prepare('DELETE FROM login_codes WHERE item_id = ? AND created_at < ?').run(claim.itemId, isoAgo(KEEP_CODES_MS));
-      const code = String(randomInt(0, 1_000_000)).padStart(6, '0');
       const now = Date.now();
+      const createdAt = new Date(now).toISOString();
+      const code = ctx.config.DEMO_MODE ? demoCode(claim.itemId, dh, createdAt) : String(randomInt(0, 1_000_000)).padStart(6, '0');
       const res = db
         .prepare('INSERT INTO login_codes (item_id, device_hash, code_hash, expires_at, created_at) VALUES (?, ?, ?, ?, ?)')
-        .run(claim.itemId, dh, codeHash(claim.itemId, dh, code), new Date(now + LOGIN_CODE_TTL_MS).toISOString(), new Date(now).toISOString());
+        .run(claim.itemId, dh, codeHash(claim.itemId, dh, code), new Date(now + LOGIN_CODE_TTL_MS).toISOString(), createdAt);
       return { id: Number(res.lastInsertRowid), code };
     })();
 
@@ -203,6 +210,23 @@ export function createAuthService(ctx: CoreContext, services: Services): AuthSer
       log.info({ itemId: claim.itemId }, 'auth: device verified');
       return 'ok';
     })();
+  }
+
+  // Demo mode only (null otherwise): the code this browser was last sent for the
+  // claim, while it can still be used, for the sign-in screen to show.
+  function demoLoginCode(claim: Claim, deviceId: string | undefined): string | null {
+    if (!ctx.config.DEMO_MODE || !validDevice(deviceId)) return null;
+    const dh = deviceHash(deviceId);
+    const row = db
+      .prepare(
+        `SELECT code_hash, attempts, expires_at, created_at FROM login_codes
+         WHERE item_id = ? AND device_hash = ? AND used_at IS NULL ORDER BY id DESC LIMIT 1`,
+      )
+      .get(claim.itemId, dh) as { code_hash: string; attempts: number; expires_at: string; created_at: string } | undefined;
+    if (!row || row.attempts >= LOGIN_CODE_MAX_ATTEMPTS || row.expires_at <= nowIso()) return null;
+    const code = demoCode(claim.itemId, dh, row.created_at);
+    // Only a code made that way: not one sent before demo mode was turned on.
+    return safeEqual(codeHash(claim.itemId, dh, code), row.code_hash) ? code : null;
   }
 
   const newDeviceId = (): string => randomBytes(32).toString('base64url');
@@ -298,5 +322,5 @@ export function createAuthService(ctx: CoreContext, services: Services): AuthSer
     await settle();
   }
 
-  return { isDeviceTrusted, sendLoginCode, verifyLoginCode, newDeviceId, csrfToken, checkCsrf, sendClaimLinks, sendClaimLinkForNumber };
+  return { isDeviceTrusted, sendLoginCode, verifyLoginCode, demoLoginCode, newDeviceId, csrfToken, checkCsrf, sendClaimLinks, sendClaimLinkForNumber };
 }

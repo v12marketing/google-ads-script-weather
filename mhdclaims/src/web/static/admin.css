@@ -78,3 +78,12 @@ dl.kv dd { margin: 0; overflow-wrap: anywhere; }
   dl.kv dd { margin-bottom: 10px; }
 }
 .actions-grid .card h2 { font-size: 1.1rem; }
+
+/* Outbox (the test site only) */
+.outbox-entry { margin: 0 0 14px; }
+.outbox-meta { margin: 0 0 6px; font-size: 0.9rem; color: var(--ink-soft); overflow-wrap: anywhere; }
+.outbox-meta strong { color: var(--ink); }
+.outbox-subject { font-size: 1.05rem; margin: 0 0 8px; overflow-wrap: anywhere; }
+.outbox-body { background: var(--bg-soft); border-radius: 8px; padding: 10px 12px; overflow-wrap: anywhere; font-size: 0.95rem; }
+.outbox-body p { margin: 0 0 8px; }
+.outbox-body p:last-child { margin-bottom: 0; }

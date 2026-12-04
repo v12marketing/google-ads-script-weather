@@ -5,6 +5,9 @@ import { SITE } from './site-info.js';
 
 export const SITE_NAME = 'Home Delivery Claims';
 
+// On every page of the test site (DEMO_MODE), so nobody mistakes it for the real one.
+export const DEMO_BANNER_TEXT = 'Test site: no real emails or texts are sent. Use test details only.';
+
 export interface PageOptions {
   title: string;
   description?: string;
@@ -19,6 +22,8 @@ export interface PageOptions {
   minimalHeader?: boolean;
   // Path of the current page, to mark the active nav link.
   path?: string;
+  // The test site (config.DEMO_MODE): shows the test-site banner.
+  demo?: boolean;
 }
 
 // /static/ is cached for a day (app.ts), so each page links its assets with a hash of
@@ -70,7 +75,8 @@ ${(o.styles ?? []).map((s) => html`<link rel="stylesheet" href="${asset(s)}">`)}
 ${(o.scripts ?? []).map((s) => html`<script src="${asset(s)}" defer></script>`)}
 </head>
 <body>
-<a class="skip-link" href="#main">Skip to content</a>
+<a class="skip-link" href="#main">Skip to content</a>${o.demo ? html`
+<p class="demo-banner" role="note">${DEMO_BANNER_TEXT}</p>` : ''}
 <header class="site-header">
   <div class="wrap header-inner">
     <a class="brand" href="/"><img src="${asset('brand/logo.webp')}" width="505" height="200" alt="${SITE.domain} home"></a>

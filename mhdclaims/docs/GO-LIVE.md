@@ -110,10 +110,9 @@ nano /opt/hdc/.env
 nano /opt/hdc/config/board.json
 ```
 
-For the test phase: `PUBLIC_BASE_URL=https://demo.homedeliveryclaims.com`;
+For the test phase: `DEMO_MODE=true` and `PUBLIC_BASE_URL=https://demo.homedeliveryclaims.com`;
 `ADMIN_PASSWORD_HASH='scrypt$...'` in **single quotes**; `board.json` for the test copy of the board.
-HighLevel: real values if ready, otherwise any placeholder (e.g. `not-connected`) in the empty
-`HIGHLEVEL_*` lines so the app starts (see "The test site" for what then works).
+The `HIGHLEVEL_*` lines can stay empty: demo mode doesn't use HighLevel (see "The test site").
 
 Caddy is set up for the main domain; point it at the test address (a local edit launch day undoes;
 if `git pull` complains about it meanwhile: `git stash`, `git pull`, `git stash pop`):
@@ -139,8 +138,8 @@ docker compose exec app node dist/scripts/monday-setup.js webhooks
 
 In a browser the padlock shows and `/admin` asks for the password (certificate trouble:
 `docker compose logs --since 10m caddy`). Re-run `webhooks` after changing `PUBLIC_BASE_URL`,
-`WEBHOOK_SECRET` or the board. With HighLevel connected, also run `highlevel-setup.js check` the
-same way and set up its workflows (SETUP.md section 9).
+`WEBHOOK_SECRET` or the board. Once HighLevel is connected (and `DEMO_MODE=false`), also run
+`highlevel-setup.js check` the same way and set up its workflows (SETUP.md section 9).
 
 ### 7. Backups
 
@@ -165,7 +164,7 @@ docker compose exec app node dist/scripts/monday-setup.js webhooks --delete
 docker compose down
 docker volume rm hdc_data
 cd /opt/hdc && git checkout deploy/Caddyfile && git pull
-nano .env                  # PUBLIC_BASE_URL=https://homedeliveryclaims.com, real HighLevel values
+nano .env                  # PUBLIC_BASE_URL=https://homedeliveryclaims.com, DEMO_MODE=false, real HighLevel values
 nano config/board.json     # the real claims board
 ```
 
@@ -208,42 +207,63 @@ A GitHub Actions workflow can run the tests on every push to `main` and, if they
 `hdc` and run step 9. It needs its own SSH key (stored as a repository secret) and SSH reachable
 from GitHub, which clashes with limiting port 22 to your own IP. Until then, step 9 by hand.
 
-## The test site, and what blocks it
+## The test site (demo mode)
 
-**The app starts without HighLevel.** `src/config.ts` only requires the `HIGHLEVEL_*` values to be
-non-empty, and nothing contacts HighLevel at startup (`src/server.ts` just creates the client).
-With placeholders, the public pages, the start-a-claim form, `/admin` and the Monday side work: a
-test claim gets its claim number and claim link on the Monday item.
+Every message to a claimant goes through HighLevel: the emails and texts, the 6-digit sign-in code
+that opens a claim page, and the settlement document for e-signature. Until the HighLevel account is
+connected, the test site runs in **demo mode**: a stand-in for HighLevel
+(`src/adapters/highlevel/demo.ts`) sends nothing and keeps everything instead, so a whole claim can
+be tried from the claimant's side without it.
 
-**But a claimant can't use it.** Every message to a claimant goes through HighLevel, and a claim
-page only opens after the visitor types a 6-digit code that is **emailed** to them (`sendLoginCode`
-in `src/services/auth.ts`; the `/c/:token/code` route in `src/web/routes/portal.ts`). Without
-HighLevel no code goes out: the tester sees "We couldn't send the email just now" and never gets
-past the sign-in screen, so status, messages, uploads, settlement and payment can't be tried.
-Confirmation and status emails fail too (they retry for about two hours, then show as failed jobs
-in `/admin`), as does "send link" in `/admin`, and the settlement e-signature is a HighLevel feature.
+**Turning it on.** In `/opt/hdc/.env` (step 5):
 
-**Ways to unblock it:**
+```sh
+DEMO_MODE=true
+PUBLIC_BASE_URL=https://demo.homedeliveryclaims.com
+```
 
-1. **No code change: connect HighLevel first** (SETUP.md section 6). Needed for launch anyway, but
-   the sending-domain check and the counsel-reviewed settlement template can take days.
-2. **Smallest code change: a demo mode** (about a day's work; not built yet):
-   - `src/config.ts`: `DEMO_MODE=true|false` (default false); refuses to start with it on when
-     `PUBLIC_BASE_URL` is the main domain, so it can't go live by mistake.
-   - New `src/adapters/highlevel/demo.ts`: a stand-in for HighLevel that sends nothing and saves
-     each email, text and settlement "document" in a new SQLite table (a migration added in
-     `src/db/index.ts`), modelled on the test fake `src/adapters/highlevel/fake.ts`.
-   - `src/server.ts`: use it instead of `HighLevelClient` when `DEMO_MODE` is on.
-   - `src/web/routes/admin.ts`: an **Outbox** tab listing the saved messages, newest first (sign-in
-     codes and claim links included), and a "Mark signed" button for a settlement document.
-   - `src/web/layout.ts`: a "Test site: no emails or texts are sent" banner on every page.
+The `HIGHLEVEL_*` lines can stay empty (or keep placeholders): demo mode doesn't use them. Start it
+as in step 6; `docker compose logs app` then says `DEMO_MODE=true: test site`. The app refuses to
+start with `DEMO_MODE=true` when `PUBLIC_BASE_URL` is `homedeliveryclaims.com` or
+`www.homedeliveryclaims.com`, so these settings can't go live by mistake. The Monday side is real:
+use the copy of the claims board, with its webhooks registered (step 6).
 
-   Testers sign in with the code from the Outbox (read to them by whoever has the admin login).
+**What testers see.**
 
-**Plan:** build demo mode now and open `demo.homedeliveryclaims.com` to the client next week, on a
-copy of the claims board. Connect HighLevel in parallel, then switch the test site to it
-(`DEMO_MODE=false`) for one full end-to-end run before launch day. Anyone who finds the test
-address can open it: use test data only.
+- A banner on every page (public site, claim page, admin): "Test site: no real emails or texts are
+  sent. Use test details only."
+- Signing in: after **Email me a code**, the code screen shows the code itself ("Test site: your
+  code is 123456"). As on the live site, it only works in the browser that asked for it; but here a
+  claim link alone is enough to open the claim, one more reason to use test details only.
+- At the bottom of the claim page, **Test site: messages sent for this claim**: every email and
+  text that claim's claimant would have had, newest first, with their links (the claim page, the
+  payment form) clickable. Only that claim's, and only once the browser is verified.
+- Settlement: setting a claim to Settlement offered "sends" the document. **Open the settlement
+  document** on the claim page (also linked in the messages) opens a stand-in signing page with the
+  claimant's name, the claim number, the amount and placeholder wording. **Sign (test site)** does
+  what HighLevel's "document signed" webhook does: the signature is checked, the board moves to
+  Settlement signed with an update on the item, and, once Monday reports that change, the claimant
+  is sent the payment form link. **Decline** takes the declined path: an update on the item and a Monday
+  notification to the claim's adjuster, about 10 minutes after the document was sent (as with
+  HighLevel).
+- `/admin` has an **Outbox** tab: everything kept, newest first, with sign-in codes and claim links
+  in full, a filter by claim number and links to each claim's admin page. "Manage your claim"
+  emails a link only there, so whoever has the admin login reads it to the tester (or copies the
+  claim link from the Monday item).
+
+Not covered by demo mode: replies to our emails and texts, STATUS texts, HighLevel's own delivery
+(sending domain, spam folders) and the real settlement template. Those need HighLevel.
+
+**Switching the test site to HighLevel.** Once HighLevel is connected (SETUP.md section 6): put the
+real `HIGHLEVEL_*` values in `.env`, set `DEMO_MODE=false`, `docker compose up -d`, run
+`highlevel-setup.js check` and set up the workflows (SETUP.md section 9). Test with new claims from
+then on: claims made in demo mode point at the stand-in's contacts and documents, which HighLevel
+doesn't know.
+
+**Plan:** open `demo.homedeliveryclaims.com` to the client next week in demo mode, on a copy of the
+claims board. Connect HighLevel in parallel, then switch the test site to it (`DEMO_MODE=false`) for
+one full end-to-end run before launch day. Anyone who finds the test address can open it: use test
+data only.
 
 ## Cloudflare settings
 

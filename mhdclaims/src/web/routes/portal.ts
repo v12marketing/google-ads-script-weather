@@ -1,4 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { DemoOutbox, demoSignUrl, type DemoOutboxEntry } from '../../adapters/highlevel/demo.js';
 import { statusKeyForLabel } from '../../board-config.js';
 import type { Claim, ClaimFile, ClaimMessage, StatusKey } from '../../domain/types.js';
 import { DEVICE_ID_RE, maskEmail, maskPhone } from '../../services/auth.js';
@@ -9,6 +10,7 @@ import { ALLOWED_UPLOAD_EXTENSIONS } from '../../services/files.js';
 import { MAX_MESSAGE_CHARS } from '../../services/messaging.js';
 import { ContactConflictError } from '../../services/notifier.js';
 import { formatDate, formatMoney } from '../../services/templates.js';
+import { CHANNEL_NAMES, outboxLinkPrefixes, outboxText } from '../demo-outbox.js';
 import { html, raw, textToHtml, type Html } from '../html.js';
 import { page } from '../layout.js';
 
@@ -136,11 +138,14 @@ type VerifyStage = 'start' | 'code' | 'locked';
 export async function registerPortalRoutes(app: FastifyInstance, ctx: AppContext): Promise<void> {
   const { repo, services, log, config } = ctx;
   const auth = services.auth;
+  // The test site only (DEMO_MODE): what the HighLevel stand-in kept instead of sending.
+  const demoOutbox = config.DEMO_MODE ? new DemoOutbox(ctx.db) : null;
+  const demoLinkPrefixes = outboxLinkPrefixes(config, ctx.board);
 
   // --- rendering ---
 
   const portalPage = (title: string, body: Html): string =>
-    page({ title, body, styles: ['portal.css'], scripts: ['portal.js'], noindex: true, minimalHeader: true });
+    page({ title, body, styles: ['portal.css'], scripts: ['portal.js'], noindex: true, minimalHeader: true, demo: config.DEMO_MODE });
 
   const sendHtml = (reply: FastifyReply, status: number, title: string, body: Html): FastifyReply =>
     reply.code(status).type('text/html; charset=utf-8').send(portalPage(title, body));
@@ -276,11 +281,16 @@ ${sendCodeForm('Email me a new code', true)}
 </div>`;
     }
 
+    // The test site sends no email: it shows this browser its code instead.
+    const demoCode = auth.demoLoginCode(claim, deviceId);
     return html`<div class="portal-narrow">
 <h1>Enter your code</h1>
 ${alertBox}
 <div class="card stack">
-<p>Enter the 6-digit code we emailed to <strong>${masked}</strong>. Codes work for 10 minutes. If you can't find the email, check your spam or junk folder.</p>
+<p>Enter the 6-digit code we emailed to <strong>${masked}</strong>. Codes work for 10 minutes. If you can't find the email, check your spam or junk folder.</p>${
+      demoCode ? html`
+<p class="alert alert-info demo-code" role="status">Test site: your code is <strong>${demoCode}</strong></p>` : ''
+    }
 <form method="post" action="${base}/verify" class="code-form">
 ${csrf}
 <label class="field" for="code"><span>Your 6-digit code</span>
@@ -373,8 +383,10 @@ ${steps.map(
   function settlementPanel(claim: Claim): Html | null {
     const amount = settlementOffer(claim);
     if (amount === null) return null;
-    // The claimant's own signing link from HighLevel, once the integration has it.
-    const signUrl = claim.settlementSignUrl && /^https:\/\//i.test(claim.settlementSignUrl) ? claim.settlementSignUrl : null;
+    // The claimant's own signing link from HighLevel, once the integration has
+    // it; on the test site, its own signing page straight away.
+    const link = claim.settlementSignUrl ?? demoDocumentUrl(claim);
+    const signUrl = link && /^https:\/\//i.test(link) ? link : null;
     return html`<section class="card panel panel-action" aria-labelledby="settlement-title">
 <h2 id="settlement-title">Your settlement offer</h2>
 <p class="amount">${formatMoney(amount)}</p>
@@ -382,6 +394,13 @@ ${steps.map(
 ${signUrl ? html`<p><a class="btn btn-primary" href="${signUrl}" target="_blank" rel="noopener noreferrer">Open the settlement document</a></p>` : ''}
 <p class="small muted">Questions about the offer? Send us a message below before you sign.</p>
 </section>`;
+  }
+
+  // The test site's signing page for the claim's current settlement document.
+  function demoDocumentUrl(claim: Claim): string | null {
+    if (!demoOutbox) return null;
+    const { documentId } = repo.getSettlementRefs(claim.itemId);
+    return documentId && demoOutbox.document(documentId) ? demoSignUrl(config.PUBLIC_BASE_URL, documentId) : null;
   }
 
   // "What happens next" for the claim's status.
@@ -438,6 +457,33 @@ ${signUrl ? html`<p><a class="btn btn-primary" href="${signUrl}" target="_blank"
 <div class="msg-meta"><strong>${mine ? 'You' : 'Claims team'}</strong>${when ? html` <time datetime="${m.createdAt}">${when}</time>` : ''}</div>
 <div class="msg-body">${textToHtml(m.body)}</div>
 </li>`;
+  }
+
+  function demoEntry(e: DemoOutboxEntry): Html {
+    const when = formatDateTime(e.createdAt);
+    const to = e.channel === 'sms' ? maskPhone(e.toAddress) : maskEmail(e.toAddress);
+    const answer =
+      e.status === 'signed' ? `Signed ${formatDateTime(e.signedAt ?? e.createdAt)}` : e.status === 'declined' ? 'Declined' : 'Waiting for signature';
+    return html`<li class="demo-entry">
+<p class="demo-entry-meta"><strong>${CHANNEL_NAMES[e.channel]}</strong>${to ? ` to ${to}` : ''}${when ? html` <time datetime="${e.createdAt}">${when}</time>` : ''}</p>
+${e.subject ? html`<p class="demo-entry-subject">${e.subject}</p>` : ''}
+<div class="demo-entry-body">${outboxText(e.body, demoLinkPrefixes)}</div>
+${e.channel === 'document' ? html`<p class="small muted">${answer}</p>` : ''}
+</li>`;
+  }
+
+  // The test site only: every email, text and settlement document kept for this
+  // claim (and no other), newest first, so testers can follow the claimant's
+  // side without an inbox.
+  function demoMessages(claim: Claim): Html | '' {
+    if (!demoOutbox) return '';
+    const entries = demoOutbox.list({ itemId: claim.itemId, limit: 100 });
+    return html`
+<section class="card demo-messages" id="test-messages" aria-labelledby="test-messages-title">
+<h2 id="test-messages-title">Test site: messages sent for this claim</h2>
+<p class="small muted">On the live site these go to the claimant's email and phone. This test site sends nothing: this is what it would have sent, newest first.</p>
+${entries.length ? html`<ol class="demo-list">${entries.map(demoEntry)}</ol>` : html`<p class="muted">Nothing yet.</p>`}
+</section>`;
   }
 
   function claimView(claim: Claim, token: string, deviceId: string, o: ClaimViewOptions = {}): Html {
@@ -550,7 +596,7 @@ ${
 <button type="submit" class="btn btn-secondary" data-busy-label="Uploading…">Upload</button>
 </form>
 </section>
-<p class="small muted private-note">This page is private to you. Please don't share its link.</p>
+<p class="small muted private-note">This page is private to you. Please don't share its link.</p>${demoMessages(claim)}
 </div>`;
   }
 

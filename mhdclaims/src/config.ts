@@ -80,12 +80,51 @@ const EnvSchema = z.object({
     .enum(['true', 'false'])
     .default('true')
     .transform((v) => v === 'true'),
+  // The test site (docs/GO-LIVE.md, "The test site"): HighLevel is replaced by
+  // a stand-in (adapters/highlevel/demo.ts) that sends nothing and keeps every
+  // email, text and settlement document for the claim page and /admin to show.
+  // Never on the live domain (checked below).
+  DEMO_MODE: z
+    .enum(['true', 'false'])
+    .default('false')
+    .transform((v) => v === 'true'),
 });
 
 export type AppConfig = z.infer<typeof EnvSchema>;
 
+// The live site's hosts. Demo mode refuses to start on them, so the test site's
+// settings can't go live by mistake.
+export const LIVE_HOSTS: readonly string[] = ['homedeliveryclaims.com', 'www.homedeliveryclaims.com'];
+
+const hostOf = (url: string): string => {
+  try {
+    return new URL(url).hostname.toLowerCase().replace(/\.$/, '');
+  } catch {
+    return '';
+  }
+};
+
+// In demo mode nothing talks to HighLevel, so its settings may be left empty
+// (or hold placeholders) until the account is connected.
+const DemoEnvSchema = EnvSchema.extend({
+  HIGHLEVEL_API_TOKEN: z.string().default(''),
+  HIGHLEVEL_LOCATION_ID: z.string().default(''),
+  HIGHLEVEL_EMAIL_FROM: z.string().default(''),
+  HIGHLEVEL_SETTLEMENT_TEMPLATE_ID: z.string().default(''),
+  HIGHLEVEL_USER_ID: z.string().default(''),
+}).superRefine((c, ctx) => {
+  if (LIVE_HOSTS.includes(hostOf(c.PUBLIC_BASE_URL))) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['DEMO_MODE'],
+      message: `DEMO_MODE=true is for the test site only, and PUBLIC_BASE_URL is the live site (${c.PUBLIC_BASE_URL}). Set DEMO_MODE=false for the live site, or PUBLIC_BASE_URL=https://demo.homedeliveryclaims.com for the test site.`,
+    });
+  }
+});
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
-  const parsed = EnvSchema.safeParse(env);
+  // Any other value of DEMO_MODE is rejected by EnvSchema with the rest.
+  const parsed = (env.DEMO_MODE === 'true' ? DemoEnvSchema : EnvSchema).safeParse(env);
   if (!parsed.success) {
     const issues = parsed.error.issues.map((i) => `  ${i.path.join('.')}: ${i.message}`).join('\n');
     throw new Error(`Invalid environment configuration:\n${issues}`);
@@ -128,6 +167,7 @@ export function testConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     REQUIRE_TERMS_ACCEPTANCE: false,
     LOG_LEVEL: 'silent',
     WORKER_ENABLED: true,
+    DEMO_MODE: false,
     ...overrides,
   };
 }

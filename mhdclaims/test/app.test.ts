@@ -8,6 +8,8 @@ describe('redactUrl', () => {
     expect(redactUrl('/webhooks/monday/s3cret-path-value')).toBe('/webhooks/monday/[redacted]');
     expect(redactUrl('/webhooks/highlevel/s3cret-path-value?x=1')).toBe('/webhooks/highlevel/[redacted]');
     expect(redactUrl('/find-my-claim?email=jane@example.com')).toBe('/find-my-claim');
+    // The test site's signing links (DEMO_MODE).
+    expect(redactUrl('/demo/sign/demo_doc_AbCdEfGhIjKlMnOp')).toBe('/demo/sign/[redacted]');
   });
 
   it('leaves other paths alone', () => {

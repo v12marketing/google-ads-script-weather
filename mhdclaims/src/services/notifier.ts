@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { sendingForClaim } from '../adapters/highlevel/send-scope.js';
 import type { ContactIdentity } from '../adapters/highlevel/types.js';
 import { STATUS_KEYS, type Claim, type StatusKey, type TemplateKey, type TemplateVars } from '../domain/types.js';
 import { html, raw, type Html } from '../web/html.js';
@@ -263,7 +264,7 @@ export function createNotifier(ctx: CoreContext, services: Services): Notifier {
       log.warn({ itemId: c.itemId, channel: 'sms' }, 'claimant SMS not sent: the HighLevel contact has another phone');
       return false;
     }
-    await highlevel.sendSms({ contactId: contact.id, message });
+    await sendingForClaim(c.itemId, () => highlevel.sendSms({ contactId: contact.id, message }));
     log.info({ itemId: c.itemId, channel: 'sms' }, 'claimant SMS sent');
     return true;
   }
@@ -323,7 +324,9 @@ export function createNotifier(ctx: CoreContext, services: Services): Notifier {
       if (v.paymentFormUrl) buttons.push({ url: v.paymentFormUrl, label: 'Choose how to be paid' });
       const content = { subject, bodyText: services.templates.render(t.emailBody, v), claimNumber: c.claimNumber, buttons, linkPrefixes, logoUrl };
       // A failure here propagates so the job retries; channels already sent are skipped then.
-      await highlevel.sendEmail({ contactId, subject, html: renderEmailHtml(content), text: renderEmailText(content) });
+      await sendingForClaim(c.itemId, () =>
+        highlevel.sendEmail({ contactId, subject, html: renderEmailHtml(content), text: renderEmailText(content) }),
+      );
       if (emailKey) repo.markEventProcessed(emailKey);
       result.emailSent = true;
     }
@@ -335,7 +338,7 @@ export function createNotifier(ctx: CoreContext, services: Services): Notifier {
       const message = services.templates.render(t.sms, { ...vars, amountClaimed: '', settlementAmount: '' }).trim();
       if (message) {
         try {
-          await highlevel.sendSms({ contactId, message });
+          await sendingForClaim(c.itemId, () => highlevel.sendSms({ contactId, message }));
           if (smsKey) repo.markEventProcessed(smsKey);
           result.smsSent = true;
         } catch (err) {

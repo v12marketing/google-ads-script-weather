@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { DemoOutbox, demoSignUrl, type DemoOutboxEntry } from '../../adapters/highlevel/demo.js';
 import { formatClaimNumber, validClaimNumber } from '../../db/repo.js';
 import {
   EVENT_TEMPLATE_KEYS,
@@ -25,13 +26,15 @@ import {
   VerifiedCredentialCache,
   verifyPassword,
 } from '../admin-auth.js';
+import { CHANNEL_NAMES, outboxLinkPrefixes, outboxText } from '../demo-outbox.js';
 import { html, raw, textToHtml, type Html } from '../html.js';
 import { page } from '../layout.js';
 
 // The team's admin page: /admin. HTTP Basic auth against ADMIN_USER /
 // ADMIN_PASSWORD_HASH, attempts limited per IP (per /64 for IPv6) and only a
 // couple of password checks at once. Every POST carries a CSRF token and must
-// come from our own origin. Never shows portal tokens.
+// come from our own origin. Never shows portal tokens, except on the test
+// site's Outbox (DEMO_MODE), whose job is to show what would have been sent.
 
 const REALM = 'Basic realm="Home Delivery Claims admin", charset="UTF-8"';
 const CSP =
@@ -110,6 +113,9 @@ const VAR_HELP: Record<keyof TemplateVars, string> = {
 };
 const VAR_NAMES = Object.keys(VAR_HELP) as Array<keyof TemplateVars>;
 const PLACEHOLDER_RE = /\{\{\s*([^{}]*?)\s*\}\}/g;
+
+// Outbox entries per page (the test site).
+export const OUTBOX_PAGE_SIZE = 100;
 
 const isStatusKey = (k: string): k is StatusKey => (STATUS_KEYS as readonly string[]).includes(k);
 const isTemplateKey = (k: string): k is TemplateKey => (TEMPLATE_KEYS as readonly string[]).includes(k);
@@ -227,6 +233,8 @@ export async function registerAdminRoutes(app: FastifyInstance, ctx: AppContext)
     ['/admin/templates', 'Messages'],
     ['/admin/jobs', 'Jobs'],
     ['/admin/claims', 'Claims'],
+    // The test site only: what the HighLevel stand-in kept instead of sending.
+    ...(config.DEMO_MODE ? [['/admin/outbox', 'Outbox'] as [string, string]] : []),
   ];
 
   const adminPage = (title: string, body: Html, active?: string): string =>
@@ -239,6 +247,7 @@ export async function registerAdminRoutes(app: FastifyInstance, ctx: AppContext)
       styles: ['admin.css'],
       noindex: true,
       minimalHeader: true,
+      demo: config.DEMO_MODE,
     });
 
   const send = (reply: FastifyReply, status: number, title: string, body: Html, active?: string): FastifyReply =>
@@ -913,6 +922,81 @@ ${claimFlash(c, f)}
         const ok = await writeLinkToMonday(claim);
         return reply.redirect(ok ? backTo(claim, 'link-written') : backTo(claim, '', ['monday']), 303);
       });
+
+      // --- outbox (the test site only) ---
+
+      // Every email, text and settlement document the HighLevel stand-in kept,
+      // newest first, in full: sign-in codes and claim links included, so whoever
+      // has the admin login can help a tester along.
+      if (config.DEMO_MODE) {
+        const outbox = new DemoOutbox(db);
+        const linkPrefixes = outboxLinkPrefixes(config, board);
+
+        const outboxEntry = (e: DemoOutboxEntry, claimOf: (itemId: string) => Claim | null): Html => {
+          const claim = e.itemId ? claimOf(e.itemId) : null;
+          const doc =
+            e.channel === 'document' && e.documentId
+              ? html`<p class="small">${formatMoney(e.amount)} for ${e.claimantName ?? ''} · ${
+                  e.status === 'signed'
+                    ? `signed ${formatDateTime(e.signedAt)}${e.signerIp ? ` from ${e.signerIp}` : ''}`
+                    : e.status === 'declined'
+                      ? 'declined'
+                      : 'waiting for signature'
+                } · <a href="${demoSignUrl(baseUrl, e.documentId)}">Open the signing page</a></p>`
+              : '';
+          return html`<article class="card outbox-entry" id="outbox-${e.id}">
+  <p class="outbox-meta"><strong>${CHANNEL_NAMES[e.channel]}</strong> to ${e.toAddress ?? 'no address'} · <time datetime="${e.createdAt}">${formatDateTime(e.createdAt)}</time> · ${
+    claim
+      ? html`claim <a href="/admin/claims?q=${encodeURIComponent(claim.claimNumber)}">${claim.claimNumber}</a>`
+      : html`<span class="muted">no claim recorded</span>`
+  }</p>
+  ${e.subject ? html`<h2 class="outbox-subject">${e.subject}</h2>` : ''}
+  <div class="outbox-body">${outboxText(e.body, linkPrefixes)}</div>
+  ${doc}
+</article>`;
+        };
+
+        admin.get('/outbox', async (req, reply) => {
+          const q = (query(req, 'claim') ?? '').trim().slice(0, 254);
+          const before = query(req, 'before');
+          const beforeId = before && /^\d{1,12}$/.test(before) ? Number(before) : undefined;
+          const found = q ? findClaims(q) : null;
+          const claim = found?.length === 1 && !q.includes('@') ? found[0]! : null;
+          const filter = html`<form method="get" action="/admin/outbox" class="search">
+  <label class="field"><span>Claim number</span>
+    <input type="text" name="claim" value="${q}" placeholder="HDC-000123" maxlength="60" autocomplete="off"></label>
+  <button class="btn btn-primary" type="submit">Show</button>
+  ${q ? html`<a class="btn btn-secondary" href="/admin/outbox">Show all</a>` : ''}
+</form>`;
+          const intro = html`<h1>Outbox</h1>
+<p class="lead">This is the test site: nothing is emailed or texted. Everything that would have been sent is kept here instead, newest first, with sign-in codes and claim links in full.</p>
+${filter}`;
+          if (q && !claim) {
+            return send(reply, 404, 'Outbox', html`${intro}${alert('info', 'No claim found with that number.')}`, '/admin/outbox');
+          }
+          const entries = outbox.list({ itemId: claim?.itemId, beforeId, limit: OUTBOX_PAGE_SIZE });
+          // One lookup per claim, however many of its messages are on the page.
+          const claims = new Map<string, Claim | null>();
+          const claimOf = (itemId: string): Claim | null => {
+            if (!claims.has(itemId)) claims.set(itemId, repo.getClaim(itemId));
+            return claims.get(itemId)!;
+          };
+          const older =
+            entries.length === OUTBOX_PAGE_SIZE
+              ? `/admin/outbox?${new URLSearchParams({ ...(q ? { claim: q } : {}), before: String(entries.at(-1)!.id) }).toString()}`
+              : null;
+          return send(
+            reply,
+            200,
+            'Outbox',
+            html`${intro}
+${claim ? html`<p>Showing claim <a href="/admin/claims?q=${encodeURIComponent(claim.claimNumber)}">${claim.claimNumber}</a> only.</p>` : ''}
+${entries.length ? entries.map((e) => outboxEntry(e, claimOf)) : html`<p class="muted">Nothing ${beforeId ? 'older' : 'yet'}.</p>`}
+${older ? html`<p><a class="btn btn-secondary" href="${older}">Older</a></p>` : ''}`,
+            '/admin/outbox',
+          );
+        });
+      }
     },
     { prefix: '/admin' },
   );

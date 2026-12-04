@@ -11,6 +11,7 @@ import { registerPublicRoutes } from './routes/public.js';
 import { registerPortalRoutes } from './routes/portal.js';
 import { registerWebhookRoutes } from './routes/webhooks.js';
 import { registerAdminRoutes } from './routes/admin.js';
+import { registerDemoRoutes } from './routes/demo.js';
 import { clientKey } from './admin-auth.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -18,12 +19,14 @@ const here = dirname(fileURLToPath(import.meta.url));
 // build step copies them (see package.json "build").
 export const STATIC_DIR = join(here, 'static');
 
-// URLs carry the claim's private token (/c/<token>) and the webhook secret
-// (/webhooks/<source>/<secret>): never log them, nor any query string.
+// URLs carry the claim's private token (/c/<token>), the webhook secret
+// (/webhooks/<source>/<secret>) and, on the test site, a settlement document's
+// signing link (/demo/sign/<id>): never log them, nor any query string.
 export function redactUrl(url: string): string {
   return (url.split('?')[0] ?? '')
     .replace(/^\/c\/[^/]+/, '/c/[redacted]')
-    .replace(/^\/webhooks\/([^/]+)\/[^/]+/, '/webhooks/$1/[redacted]');
+    .replace(/^\/webhooks\/([^/]+)\/[^/]+/, '/webhooks/$1/[redacted]')
+    .replace(/^\/demo\/sign\/[^/]+/, '/demo/sign/[redacted]');
 }
 
 // Fastify's own per-request lines print the raw URL; ours (onResponse below) are
@@ -78,5 +81,7 @@ export async function buildApp(ctx: AppContext): Promise<FastifyInstance> {
   await registerPortalRoutes(app, ctx);
   await registerWebhookRoutes(app, ctx);
   await registerAdminRoutes(app, ctx);
+  // The test site's settlement signing page; it doesn't exist on the live site.
+  if (ctx.config.DEMO_MODE) await registerDemoRoutes(app, ctx);
   return app;
 }

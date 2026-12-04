@@ -291,3 +291,6 @@ input[aria-invalid="true"] { border-color: var(--error); border-width: 2px; }
 }
 
 @media print { .site-header, .site-footer, .btn, .hero-art, .cta-band { display: none; } }
+
+/* The test site (DEMO_MODE): a banner on every page, and the test-only boxes on the claim page. */
+.demo-banner { margin: 0; padding: 8px 16px; background: var(--gold); color: var(--brand); font-weight: 700; font-size: 0.95rem; line-height: 1.4; text-align: center; }

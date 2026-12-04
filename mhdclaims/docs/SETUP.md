@@ -521,6 +521,7 @@ Summary:
 | `NO_RESPONSE_REMINDER_DAYS` | optional, default `7`: reminder after this many days on More info needed with no reply; `0` turns reminders and automatic closing off, including ones already scheduled |
 | `NO_RESPONSE_CLOSE_DAYS` | optional, default `7`: the claim is closed at the end of the day (New York time) this many days after the reminder; `0` reminds without a closing date and never closes. With decimals (for trying it out) the close still waits for the end of that day |
 | `REQUIRE_TERMS_ACCEPTANCE` | optional, default `true`: claimants accept the terms (and choose texts) the first time they open their claim page |
+| `DEMO_MODE` | `false` on the live site. `true` only on the test site until HighLevel is connected: nothing is emailed or texted, what would have been is shown on the claim page and in /admin (Outbox), and the `HIGHLEVEL_*` values may stay empty ([GO-LIVE.md](GO-LIVE.md), "The test site"). The app won't start with it on when `PUBLIC_BASE_URL` is `homedeliveryclaims.com` or `www.` |
 
 `/opt/hdc/config/board.json` (`nano /opt/hdc/config/board.json`), replacing the
 example values:

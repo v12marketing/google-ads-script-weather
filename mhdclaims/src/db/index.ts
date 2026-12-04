@@ -192,6 +192,56 @@ const MIGRATIONS: string[] = [
   -- nothing automated goes to the claimant (services/notifier.ts).
   ALTER TABLE claims ADD COLUMN no_contact INTEGER NOT NULL DEFAULT 0;
   `,
+  `
+  -- Demo mode only (DEMO_MODE=true, the test site): adapters/highlevel/demo.ts
+  -- stands in for HighLevel and keeps here what HighLevel would have. Empty on
+  -- the live site.
+  --
+  -- Every email, text and settlement document "sent". Nothing leaves the server;
+  -- the claim page and /admin (Outbox) show them instead.
+  CREATE TABLE demo_outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    -- The claim it was sent for, when known (no foreign key: kept even if not).
+    item_id TEXT,
+    channel TEXT NOT NULL, -- email | sms | document
+    contact_id TEXT NOT NULL,
+    -- The contact's email (email, document) or phone (sms) at the time.
+    to_address TEXT,
+    subject TEXT,
+    -- Email: the plain-text version; text: the message; document: a summary.
+    body TEXT NOT NULL,
+    html TEXT,
+    -- Settlement documents: what was merged into the document when it was sent,
+    -- and what the claimant did on the demo signing page (sent | signed | declined).
+    document_id TEXT UNIQUE,
+    claim_number TEXT,
+    claimant_name TEXT,
+    amount REAL,
+    status TEXT,
+    signed_at TEXT,
+    signer_ip TEXT,
+    updated_at TEXT
+  );
+  CREATE INDEX demo_outbox_item ON demo_outbox(item_id, id);
+  CREATE INDEX demo_outbox_contact ON demo_outbox(contact_id, channel);
+
+  -- The stand-in's contacts, so their ids stay the same across restarts.
+  CREATE TABLE demo_contacts (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL DEFAULT '',
+    first_name TEXT NOT NULL DEFAULT '',
+    email TEXT,
+    phone TEXT,
+    sms_opt_in INTEGER NOT NULL DEFAULT 0,
+    tags TEXT NOT NULL DEFAULT '[]',
+    custom_fields TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX demo_contacts_email ON demo_contacts(lower(email));
+  CREATE INDEX demo_contacts_phone ON demo_contacts(phone);
+  `,
 ];
 
 export function openDb(dataDir: string): Db {

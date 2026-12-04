@@ -154,12 +154,25 @@ one update per held-back event; `To claimant:` messages, settlement documents
 and STATUS replies are refused with a note; no no-reply wait starts. Nothing
 held back is sent later; unticking it sends only a due invitation.
 
+**Test site (`DEMO_MODE=true`).** `server.ts` uses `adapters/highlevel/demo.ts`
+instead of the HighLevel client: it sends nothing, keeps contacts in
+`demo_contacts` and every email, text and settlement document in `demo_outbox`
+(migration 7; empty on the live site), filed under the claim the notifier names
+around each send (`send-scope.ts`). The claim page shows the browser its sign-in
+code (derived, not random, in demo mode so it can be shown again; nothing more
+is stored) and that claim's kept messages; `/admin/outbox` shows them all. A
+document's link opens `/demo/sign/<id>` (`web/routes/demo.ts`, registered only
+in demo mode), whose Sign / Decline queue the same jobs, with the same parsed
+event, as HighLevel's workflow webhook. Every page carries a test-site banner.
+The app refuses to start in demo mode on the live domain.
+
 ## Code layout
 
 - `src/config.ts`, `src/board-config.ts` — environment and board mapping.
 - `src/db/` — schema/migrations and `Repo` (all SQL).
 - `src/adapters/monday|highlevel/` — `types.ts` (interfaces), `client.ts` (real
-  API), `fake.ts` (tests), `webhook.ts` (payload parsing/verification).
+  API), `fake.ts` (tests), `webhook.ts` (payload parsing/verification);
+  `highlevel/demo.ts` (the test site's stand-in, `DEMO_MODE`).
 - `src/services/` — one module per concern, wired in `src/context.ts`; job
   handlers in `handlers.ts`; the durable queue in `jobs.ts`.
 - `src/web/` — Fastify app, routes, layout, static assets.
@@ -174,5 +187,7 @@ held back is sent later; unticking it sends only a due invitation.
   reset instead of using up its attempts. On shutdown the worker finishes the
   job it is running. Done jobs are deleted after 7 days.
 - Never log or store bank details, `public_url`s, portal tokens or login codes.
+  (The test site's `demo_outbox` keeps the emails it would have sent, links and
+  codes included: showing them is its job. It stays empty on the live site.)
 - Claim amounts don't go in SMS. Settlement amounts appear on the claim page and
   the settlement document, not in email or SMS.

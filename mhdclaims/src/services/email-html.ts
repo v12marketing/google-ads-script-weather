@@ -47,9 +47,9 @@ export interface EmailContent {
   logoUrl?: string;
 }
 
-type LinkCheck = (url: string) => boolean;
+export type LinkCheck = (url: string) => boolean;
 
-function linkCheck(prefixes: string[] = []): LinkCheck {
+export function linkCheck(prefixes: string[] = []): LinkCheck {
   const allowed = prefixes.flatMap((p) => {
     try {
       const u = new URL(p);

@@ -122,3 +122,39 @@ describe('server worker switch and shutdown', () => {
     expect(await srv.exited).toBe(0);
   }, 30_000);
 });
+
+describe('server in demo mode (the test site)', () => {
+  const noHighLevel = {
+    HIGHLEVEL_API_TOKEN: '',
+    HIGHLEVEL_LOCATION_ID: '',
+    HIGHLEVEL_EMAIL_FROM: '',
+    HIGHLEVEL_SETTLEMENT_TEMPLATE_ID: '',
+    HIGHLEVEL_USER_ID: '',
+  };
+
+  it('refuses to start on the live domain, naming the setting', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'hdc-server-test-'));
+    dirs.push(dataDir);
+    const srv = startServer(dataDir, { DEMO_MODE: 'true', PUBLIC_BASE_URL: 'https://homedeliveryclaims.com' });
+    srv.listening.catch(() => {});
+    expect(await srv.exited).toBe(1);
+    expect(srv.output()).toContain('Startup failed. Invalid environment configuration:');
+    expect(srv.output()).toContain('DEMO_MODE: DEMO_MODE=true is for the test site only');
+  }, 30_000);
+
+  it('starts with the HighLevel settings empty, and says it is the test site', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'hdc-server-test-'));
+    dirs.push(dataDir);
+    const srv = startServer(dataDir, { DEMO_MODE: 'true', PUBLIC_BASE_URL: 'https://demo.homedeliveryclaims.com', WORKER_ENABLED: 'false', ...noHighLevel });
+    await srv.listening;
+    expect(srv.output()).toContain('DEMO_MODE=true: test site');
+    srv.child.kill('SIGTERM');
+    expect(await srv.exited).toBe(0);
+
+    // Without demo mode the same settings are refused, as before.
+    const live = startServer(dataDir, { PUBLIC_BASE_URL: 'https://demo.homedeliveryclaims.com', ...noHighLevel });
+    live.listening.catch(() => {});
+    expect(await live.exited).toBe(1);
+    expect(live.output()).toContain('HIGHLEVEL_API_TOKEN:');
+  }, 30_000);
+});
