@@ -523,6 +523,8 @@ describe('end to end: one claim from the form to the payment', () => {
     const page = await claimPage();
     expect(page).toContain('Payment details received');
     expect(page).not.toContain('forms.monday.com');
+    // The Settlement signed "what happens next" text asks for payment details; it must not show once they're in.
+    expect(page).not.toContain('What happens next');
 
     // Someone edits their own link to point at this claim: the signature can't match.
     const tampered = submit('HDC-000001', env.ctx.services.payment.paymentSignature('HDC-000002'));

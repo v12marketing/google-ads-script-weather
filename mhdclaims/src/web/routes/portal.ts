@@ -347,7 +347,18 @@ ${signUrl ? html`<p><a class="btn btn-primary" href="${signUrl}" target="_blank"
     // Settlement offered on the board, but no document is out (amount missing,
     // sending blocked, or the document was declined or withdrawn).
     if (claim.statusKey === 'settlement_offered' && !claim.settlementSignedAt && settlementOffer(claim) === null) return SETTLEMENT_PENDING_TEXT;
+    // Payment details are in, but the board still says Settlement signed: its
+    // text asks for the details again. The "Payment details received" panel
+    // already says what happens next, so the box stays out of the way.
+    if (claim.paymentDetailsReceivedAt && paymentPending(claim)) return '';
     return services.templates.get(claim.statusKey ?? 'received').portalText.trim();
+  }
+
+  // Signed, and the payment hasn't gone out yet: the payment step is open.
+  function paymentPending(claim: Claim): boolean {
+    const signed = !!claim.settlementSignedAt || claim.statusKey === 'settlement_signed';
+    const finished = claim.statusKey === 'payment_sent' || claim.statusKey === 'closed' || claim.statusKey === 'denied';
+    return signed && !finished;
   }
 
   function actionPanels(claim: Claim): Html {
@@ -355,9 +366,7 @@ ${signUrl ? html`<p><a class="btn btn-primary" href="${signUrl}" target="_blank"
     const settlement = settlementPanel(claim);
     if (settlement) panels.push(settlement);
 
-    const signed = !!claim.settlementSignedAt || claim.statusKey === 'settlement_signed';
-    const finished = claim.statusKey === 'payment_sent' || claim.statusKey === 'closed' || claim.statusKey === 'denied';
-    if (signed && !finished) {
+    if (paymentPending(claim)) {
       if (claim.paymentDetailsReceivedAt) {
         panels.push(html`<section class="card panel panel-success" aria-labelledby="payment-title">
 <h2 id="payment-title">Payment details received</h2>
