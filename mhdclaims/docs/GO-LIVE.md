@@ -67,7 +67,9 @@ and security rests on `.env`, not on the code being secret. `coming-soon/` stays
 - **Firewalls > Create firewall**, applied to it. Inbound: TCP 22 (from your own IP if you can),
   TCP 80, TCP 443 and UDP 443 from anywhere. Docker's ports bypass the server's own firewall.
 - Cloudflare, DNS > Records > Add record: A `demo` -> IPv4 and AAAA `demo` -> IPv6, both
-  **Proxy status: DNS only** (grey cloud). Change nothing else until launch day.
+  **Proxy status: DNS only** (grey cloud). Optionally CNAME `www.demo` -> `demo.homedeliveryclaims.com`,
+  also DNS only: `setup-test-site.sh` then redirects it to the test site. Change nothing else until
+  launch day.
 
 ### 3. Run the bootstrap script
 
@@ -171,7 +173,7 @@ nano config/board.json     # the real claims board
 Fresh `APP_SECRET` and `WEBHOOK_SECRET` values (step 5) are a good idea here. Then in Cloudflare:
 (1) Workers & Pages > the coming-soon project > **Custom domains**: remove `homedeliveryclaims.com`
 (and `www` if listed). (2) DNS > Records: delete any record still named `homedeliveryclaims.com` or
-`www` (A, AAAA or CNAME; leave MX and TXT alone) and the `demo` records; add, all **DNS only**:
+`www` (A, AAAA or CNAME; leave MX and TXT alone) and the `demo` and `www.demo` records; add, all **DNS only**:
 A `@` -> IPv4, AAAA `@` -> IPv6, CNAME `www` -> `homedeliveryclaims.com`. (3) Wait until
 `dig +short homedeliveryclaims.com` shows the server's IPv4. Then:
 

@@ -139,10 +139,29 @@ step "4/7 HTTPS for $SITE"
 # The repository's Caddyfile serves the main domain. The test site uses a copy
 # with its own address, mounted by an override file. Both files are left out of
 # git (not committed), so updating the code never conflicts with them.
-sed -e "s/^homedeliveryclaims\\.com {/$SITE {/" \
-  -e '/^www\.homedeliveryclaims\.com {/,/^}/d' \
+SERVER_IP="$(curl -4 -fsS --max-time 5 https://api.ipify.org 2>/dev/null || true)"
+DNS_IP="$(dig +short A "$SITE" | tail -n1)"
+# www.<site> redirects to <site>, like www does on the live site. Caddy needs a
+# certificate for it too, so it's only served once its DNS points here; until
+# then asking for one would just fail over and over.
+WWW_SITE="www.$SITE"
+WWW_IP="$(dig +short A "$WWW_SITE" | tail -n1)"
+SERVE_WWW=no
+if [[ "$SITE" != www.* ]] && [ -n "$SERVER_IP" ] && [ "$WWW_IP" = "$SERVER_IP" ]; then
+  SERVE_WWW=yes
+  WWW_SED=(-e "s/^www\\.homedeliveryclaims\\.com {/$WWW_SITE {/"
+    -e "s#redir https://homedeliveryclaims\\.com{uri}#redir https://$SITE{uri}#")
+else
+  WWW_SED=(-e '/^www\.homedeliveryclaims\.com {/,/^}/d')
+fi
+sed -e "s/^homedeliveryclaims\\.com {/$SITE {/" "${WWW_SED[@]}" \
   "$DEPLOY_DIR/Caddyfile" >"$DEPLOY_DIR/Caddyfile.test"
 grep -q "^$SITE {" "$DEPLOY_DIR/Caddyfile.test" || fail "Couldn't set the site address in Caddyfile.test."
+if [ "$SERVE_WWW" = yes ]; then
+  grep -q "^$WWW_SITE {" "$DEPLOY_DIR/Caddyfile.test" &&
+    grep -qF "redir https://$SITE{uri}" "$DEPLOY_DIR/Caddyfile.test" ||
+    fail "Couldn't set up the $WWW_SITE redirect in Caddyfile.test."
+fi
 cat >"$DEPLOY_DIR/docker-compose.override.yml" <<'EOF'
 # Written by setup-test-site.sh: the test site's Caddy config.
 services:
@@ -152,11 +171,16 @@ services:
 EOF
 chown "$DEPLOY_USER:$DEPLOY_USER" "$DEPLOY_DIR/Caddyfile.test" "$DEPLOY_DIR/docker-compose.override.yml"
 note "Caddy will get a certificate for $SITE by itself."
-SERVER_IP="$(curl -4 -fsS --max-time 5 https://api.ipify.org 2>/dev/null || true)"
-DNS_IP="$(dig +short A "$SITE" | tail -n1)"
 if [ -n "$SERVER_IP" ] && [ "$DNS_IP" != "$SERVER_IP" ]; then
   note "WARNING: $SITE points to '${DNS_IP:-nothing}', not this server ($SERVER_IP)."
   note "Fix the A record in Cloudflare (DNS only, grey cloud), or HTTPS won't work."
+fi
+if [ "$SERVE_WWW" = yes ]; then
+  note "$WWW_SITE will redirect to $SITE (it gets its own certificate too)."
+elif [[ "$SITE" != www.* ]]; then
+  note "$WWW_SITE isn't served: it points to '${WWW_IP:-nothing}', not this server."
+  note "To add it: in Cloudflare add a CNAME named www.${SITE%%.homedeliveryclaims.com}" \
+    "with target $SITE, DNS only (grey cloud), then run this script again."
 fi
 
 # --- 5. Build -----------------------------------------------------------------------
@@ -203,6 +227,9 @@ fi
 
 step "7/7 Starting the site"
 compose up -d --remove-orphans
+# A Caddy that was already running keeps its old settings; load the new ones.
+compose exec -T caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1 ||
+  compose restart caddy
 note "Waiting for the app to report healthy..."
 for _ in $(seq 1 30); do
   STATUS="$(docker inspect --format '{{.State.Health.Status}}' "$(compose ps -q app)" 2>/dev/null || echo starting)"
@@ -226,6 +253,18 @@ for _ in $(seq 1 24); do
 done
 if [ "$HTTPS_OK" = yes ]; then
   note "https://$SITE is up."
+  if [ "$SERVE_WWW" = yes ]; then
+    WWW_CODE=000
+    for _ in $(seq 1 12); do
+      WWW_CODE="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 "https://$WWW_SITE/" 2>/dev/null || true)"
+      case "$WWW_CODE" in 301 | 308) break ;; esac
+      sleep 5
+    done
+    case "$WWW_CODE" in
+      301 | 308) note "https://$WWW_SITE redirects to https://$SITE." ;;
+      *) note "https://$WWW_SITE isn't answering yet; Caddy may still be getting its certificate." ;;
+    esac
+  fi
   echo
   echo "    Checking the Monday board setup (one known problem is expected: the integration user):"
   compose exec -T app node dist/scripts/monday-setup.js check || true
